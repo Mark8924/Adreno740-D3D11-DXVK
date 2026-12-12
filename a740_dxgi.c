@@ -158,9 +158,21 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     LeaveCriticalSection(&device->base.presentLock);
 
     if (wait != WAIT_OBJECT_0) {
-        A740_WARN("sync_gpu_paced: wait timed out (wait=%lu val=%llu sig=%llu ahead=%u)",
+        UINT64 completed = 0ULL;
+        if (device->base.pPresentFence)
+            completed = ID3D11Fence_GetCompletedValue(device->base.pPresentFence);
+        A740_WARN("sync_gpu_paced: wait timed out (wait=%lu val=%llu done=%llu sig=%llu ahead=%u)",
                   (unsigned long)wait, (unsigned long long)wait_val,
-                  (unsigned long long)sig_val, run_ahead);
+                  (unsigned long long)completed, (unsigned long long)sig_val, run_ahead);
+        if (completed == (~0ULL) ||
+            (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1)))) {
+            device->base.presentFenceDisabled = TRUE;
+            tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
+            return D3DDDIERR_DEVICEREMOVED;
+        }
+        if (completed < wait_val) {
+            return (wait == WAIT_FAILED) ? E_FAIL : ((HRESULT)0x887A000AL); /* DXGI_ERROR_WAS_STILL_DRAWING */
+        }
     }
     if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
         device->base.presentFenceDisabled = TRUE;
