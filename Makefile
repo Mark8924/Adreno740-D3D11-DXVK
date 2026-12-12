@@ -55,7 +55,8 @@ WDK_ISYSTEM := \
 	-idirafter $(WDK_INC)/shared \
 	-idirafter $(WDK_INC)/km
 
-COMMON_FLAGS := -O2 -ffunction-sections -fdata-sections -Wno-unknown-pragmas -Wno-macro-redefined -Wno-ignored-attributes $(EXTRA_FLAGS) $(addprefix -I,$(INCLUDES)) $(WDK_ISYSTEM) $(addprefix -D,$(DXVK_DEFINES))
+X86_ARCH_FLAGS := $(if $(findstring i686,$(PREFIX)),-msse2 -mfpmath=sse,)
+COMMON_FLAGS := -O2 -DNDEBUG $(X86_ARCH_FLAGS) -ffunction-sections -fdata-sections -Wno-unknown-pragmas -Wno-macro-redefined -Wno-ignored-attributes $(EXTRA_FLAGS) $(addprefix -I,$(INCLUDES)) $(WDK_ISYSTEM) $(addprefix -D,$(DXVK_DEFINES))
 CFLAGS := -std=gnu17 $(COMMON_FLAGS)
 CXXFLAGS := -std=gnu++17 $(COMMON_FLAGS)
 LDFLAGS := -shared -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic -Wl,--gc-sections $(EXTRA_FLAGS) $(EXTRA_LDFLAGS) -lversion -lgdi32

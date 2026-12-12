@@ -37,14 +37,14 @@ static inline void triton_log_raw(const char *line)
 
 static inline BOOL tritonVerboseLogEnabled(void)
 {
-    static volatile LONG cached;
-    LONG value = InterlockedCompareExchange(&cached, 0, 0);
-    if (!value) {
-        char setting[2] = {0};
-        DWORD length = GetEnvironmentVariableA("VIRTIO_WDDM_VERBOSE", setting, sizeof(setting));
-        value = length == 1 && setting[0] == '1' ? 2 : 1;
-        InterlockedCompareExchange(&cached, value, 0);
-    }
+    static volatile LONG cached = 0;
+    LONG value = cached;
+    if (__builtin_expect(value != 0, 1))
+        return value == 2;
+    char setting[2] = {0};
+    DWORD length = GetEnvironmentVariableA("VIRTIO_WDDM_VERBOSE", setting, sizeof(setting));
+    value = (length == 1 && setting[0] == '1') ? 2 : 1;
+    InterlockedCompareExchange(&cached, value, 0);
     return value == 2;
 }
 
@@ -82,13 +82,13 @@ static inline BOOL tritonVerboseLogEnabled(void)
 /* Opt-in capture for the standalone D2D reproduction. No global DWM trace. */
 static inline BOOL tritonShaderDiagEnabled(void)
 {
-    static volatile LONG cached;
-    LONG value = InterlockedCompareExchange(&cached, 0, 0);
-    if (!value) {
-        char dir[2];
-        value = GetEnvironmentVariableA("VIRTIO_WDDM_SHADER_DIAG", dir, sizeof(dir)) ? 2 : 1;
-        InterlockedCompareExchange(&cached, value, 0);
-    }
+    static volatile LONG cached = 0;
+    LONG value = cached;
+    if (__builtin_expect(value != 0, 1))
+        return value == 2;
+    char dir[2];
+    value = GetEnvironmentVariableA("VIRTIO_WDDM_SHADER_DIAG", dir, sizeof(dir)) ? 2 : 1;
+    InterlockedCompareExchange(&cached, value, 0);
     return value == 2;
 }
 
