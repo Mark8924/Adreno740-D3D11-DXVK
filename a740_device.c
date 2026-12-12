@@ -503,6 +503,7 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
         EnterCriticalSection(&device->base.presentLock);
         device->base.presentFenceReady = FALSE;
         device->base.presentFenceDisabled = TRUE;
+        a740_dxgi_clear_blit_view_cache_locked(device);
         if (device->base.pBlitVS)      { ID3D11VertexShader_Release(device->base.pBlitVS);      device->base.pBlitVS = NULL; }
         if (device->base.pBlitPS)      { ID3D11PixelShader_Release(device->base.pBlitPS);       device->base.pBlitPS = NULL; }
         if (device->pBlitPSRot)        { ID3D11PixelShader_Release(device->pBlitPSRot);         device->pBlitPSRot = NULL; }

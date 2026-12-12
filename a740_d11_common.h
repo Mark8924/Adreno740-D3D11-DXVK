@@ -83,6 +83,26 @@ typedef struct A740D11RetiredVk {
     UINT64                   fence_value;
 } A740D11RetiredVk;
 
+#define A740_BLIT_VIEW_CACHE_SIZE 4u
+
+typedef struct A740BlitSrvCacheEntry {
+    ID3D11Resource           *pResource;
+    DXGI_FORMAT               format;
+    UINT                      mip;
+    UINT                      array_slice;
+    UINT                      is_array;
+    ID3D11ShaderResourceView *srv;
+} A740BlitSrvCacheEntry;
+
+typedef struct A740BlitRtvCacheEntry {
+    ID3D11Resource         *pResource;
+    DXGI_FORMAT             format;
+    UINT                    mip;
+    UINT                    array_slice;
+    UINT                    is_array;
+    ID3D11RenderTargetView *rtv;
+} A740BlitRtvCacheEntry;
+
 typedef struct A740D11Device {
     /* MUST be at offset 0 so triton's (PTRITON_DEVICE)hDevice.pDrvPrivate works! */
     TRITON_DEVICE           base;
@@ -110,6 +130,20 @@ typedef struct A740D11Device {
      * bounded CPU/GPU run-ahead pacing instead of stalling to idle every frame. */
     D3DKMT_HANDLE            recent_primary_allocs[4];
     UINT                     recent_primary_count;
+
+    /* Dedicated presentation fence ring (protected by presentLock) so asynchronous
+     * external-resource retirement signals on base.pPresentFence never collapse
+     * bounded CPU/GPU run-ahead pacing during texture churn. */
+    UINT64                   paced_present_values[4];
+    UINT                     paced_present_count;
+    UINT                     paced_present_cursor;
+
+    /* Bounded per-device SRV/RTV cache for DXGI shader Blt1 stretch/convert passes
+     * (protected by presentLock, evicted on DestroyResource and DestroyDevice). */
+    A740BlitSrvCacheEntry    blit_srv_cache[A740_BLIT_VIEW_CACHE_SIZE];
+    UINT                     blit_srv_cursor;
+    A740BlitRtvCacheEntry    blit_rtv_cache[A740_BLIT_VIEW_CACHE_SIZE];
+    UINT                     blit_rtv_cursor;
 
     /* WDDM 2.0+ paging queue sync object for MakeResident E_PENDING waits */
     D3DKMT_HANDLE            hPagingSyncObj;
@@ -176,6 +210,8 @@ VOID    APIENTRY a740_open_resource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
 VOID    APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource);
 
 /* DXGI entrypoints */
+void    a740_dxgi_evict_resource_cache(A740D11Device *device, ID3D11Resource *pResource, D3DKMT_HANDLE hKMAllocation);
+void    a740_dxgi_clear_blit_view_cache_locked(A740D11Device *device);
 void    a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms);
 HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead);
 HRESULT a740_sync_gpu_done(A740D11Device *device);

@@ -1679,22 +1679,22 @@ def main() -> None:
         "      }\n",
         "  void DxvkSubmissionQueue::submitCmdLists() {\n"
         "    env::setThreadName(\"dxvk-submit\");\n"
+        "    const bool isUma = m_device->isUnifiedMemoryArchitecture();\n"
         "    bool trimmedIdle = false;\n"
         "\n"
         "    while (!m_stopped.load()) {\n"
         "      DxvkSubmitEntry entry;\n"
-        "      bool needIdleTrim = !trimmedIdle\n"
-        "        && m_device->isUnifiedMemoryArchitecture()\n"
-        "        && m_device->m_objects.memoryManager().hasIdleCleanupPending();\n"
         "\n"
         "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
         "\n"
-        "        if (needIdleTrim && m_submitQueue.empty() && !m_stopped.load()) {\n"
+        "        if (isUma && !trimmedIdle && m_submitQueue.empty() && !m_stopped.load()) {\n"
         "          if (!m_appendCond.wait_for(lock, std::chrono::seconds(5), [this] {\n"
         "            return m_stopped.load() || !m_submitQueue.empty();\n"
         "          })) {\n"
         "            lock.unlock();\n"
-        "            m_device->m_objects.memoryManager().trim();\n"
+        "            auto& mm = m_device->m_objects.memoryManager();\n"
+        "            if (mm.hasIdleCleanupPending())\n"
+        "              mm.trim();\n"
         "            trimmedIdle = true;\n"
         "            continue;\n"
         "          }\n"
@@ -1710,7 +1710,27 @@ def main() -> None:
         "        entry = std::move(m_submitQueue.front());\n"
         "        trimmedIdle = false;\n"
         "      }\n",
-        "dxvk_queue.cpp: add zero-polling one-shot 5s idle trim for UMA processes",
+        "dxvk_queue.cpp: add zero-polling one-shot 5s idle trim off the active submission hot path",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_initializer.h",
+        "    // Maximum amount of staging memory to allocate before flushing\n"
+        "    constexpr static size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 12u : 48u) << 20;\n"
+        "\n"
+        "    // Maximum amount of memory in flight. If there are pending uploads while\n"
+        "    // this limit is exceeded, further initialization will be stalled.\n"
+        "    constexpr static size_t MaxMemoryInFlight = 4u * MaxMemoryPerSubmission;\n",
+        "    // Maximum amount of staging memory to allocate before flushing.\n"
+        "    // On 3K (3048x2032) displays a single RGBA8 surface is 23.63 MiB; keeping\n"
+        "    // 32-bit x86 at 12 MiB forced mid-frame stalls on every 3K texture upload.\n"
+        "    // Raise x86 to 28 MiB / 64 MiB in-flight (safe for 32-bit VA space).\n"
+        "    constexpr static size_t MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 28u : 48u) << 20;\n"
+        "\n"
+        "    // Maximum amount of memory in flight. If there are pending uploads while\n"
+        "    // this limit is exceeded, further initialization will be stalled.\n"
+        "    constexpr static size_t MaxMemoryInFlight = (env::is32BitHostPlatform() ? 64u : 192u) << 20;\n",
+        "d3d11_initializer.h: avoid x86 12 MiB 3K texture upload cliff (28 MiB submit / 64 MiB in-flight)",
     )
 
     replace_once(

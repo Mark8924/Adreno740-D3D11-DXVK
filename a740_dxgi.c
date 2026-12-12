@@ -115,12 +115,25 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
         return hr;
     }
 
-    /* Droid-VM Triton bounded run-ahead pacing: wait on frame (N - run_ahead) so
-     * CPU command recording overlaps GPU execution instead of draining the pipeline
-     * to idle on every frame. run_ahead == 0 performs a full synchronous drain. */
-    UINT64 wait_val = (run_ahead == 0u)
-        ? sig_val
-        : ((sig_val > (UINT64)run_ahead + 1ULL) ? (sig_val - (UINT64)run_ahead) : 0ULL);
+    /* Dedicated presentation fence history: wait on presented frame (N - run_ahead)
+     * rather than subtracting run_ahead from the shared fence timeline, so external
+     * resource retirements in a740_destroy_resource() never collapse CPU/GPU overlap.
+     * run_ahead == 0 performs a full synchronous drain. */
+    device->paced_present_values[device->paced_present_cursor & 3u] = sig_val;
+    device->paced_present_cursor++;
+    if (device->paced_present_count < 4u)
+        device->paced_present_count++;
+
+    UINT64 wait_val = 0ULL;
+    if (run_ahead == 0u) {
+        wait_val = sig_val;
+    } else {
+        UINT eff_ahead = (run_ahead > 3u) ? 3u : run_ahead;
+        if (device->paced_present_count > eff_ahead) {
+            UINT idx = (device->paced_present_cursor - 1u - eff_ahead) & 3u;
+            wait_val = device->paced_present_values[idx];
+        }
+    }
     if (wait_val == 0ULL) {
         LeaveCriticalSection(&device->base.presentLock);
         return S_OK;
@@ -411,6 +424,172 @@ static bool a740_ensure_blit_rig_locked(A740D11Device *device) {
     return true;
 }
 
+void a740_dxgi_clear_blit_view_cache_locked(A740D11Device *device) {
+    if (!device)
+        return;
+    for (UINT i = 0u; i < A740_BLIT_VIEW_CACHE_SIZE; i++) {
+        if (device->blit_srv_cache[i].srv) {
+            ID3D11ShaderResourceView_Release(device->blit_srv_cache[i].srv);
+            device->blit_srv_cache[i].srv = NULL;
+        }
+        device->blit_srv_cache[i].pResource = NULL;
+        if (device->blit_rtv_cache[i].rtv) {
+            ID3D11RenderTargetView_Release(device->blit_rtv_cache[i].rtv);
+            device->blit_rtv_cache[i].rtv = NULL;
+        }
+        device->blit_rtv_cache[i].pResource = NULL;
+    }
+    device->blit_srv_cursor = 0u;
+    device->blit_rtv_cursor = 0u;
+}
+
+void a740_dxgi_evict_resource_cache(A740D11Device *device, ID3D11Resource *pResource, D3DKMT_HANDLE hKMAllocation) {
+    if (!device || (!pResource && hKMAllocation == 0u))
+        return;
+
+    ID3D11ShaderResourceView *drop_srvs[A740_BLIT_VIEW_CACHE_SIZE] = {0};
+    ID3D11RenderTargetView   *drop_rtvs[A740_BLIT_VIEW_CACHE_SIZE] = {0};
+    UINT drop_srv_n = 0u;
+    UINT drop_rtv_n = 0u;
+
+    if (device->base.presentLockInit)
+        EnterCriticalSection(&device->base.presentLock);
+
+    if (pResource) {
+        for (UINT i = 0u; i < A740_BLIT_VIEW_CACHE_SIZE; i++) {
+            if (device->blit_srv_cache[i].pResource == pResource) {
+                drop_srvs[drop_srv_n++] = device->blit_srv_cache[i].srv;
+                device->blit_srv_cache[i].srv = NULL;
+                device->blit_srv_cache[i].pResource = NULL;
+            }
+            if (device->blit_rtv_cache[i].pResource == pResource) {
+                drop_rtvs[drop_rtv_n++] = device->blit_rtv_cache[i].rtv;
+                device->blit_rtv_cache[i].rtv = NULL;
+                device->blit_rtv_cache[i].pResource = NULL;
+            }
+        }
+    }
+
+    if (hKMAllocation != 0u && device->recent_primary_count > 0u) {
+        for (UINT i = 0u; i < device->recent_primary_count; ) {
+            if (device->recent_primary_allocs[i] == hKMAllocation) {
+                device->recent_primary_allocs[i] = device->recent_primary_allocs[--device->recent_primary_count];
+                device->recent_primary_allocs[device->recent_primary_count] = 0u;
+            } else {
+                i++;
+            }
+        }
+    }
+
+    if (device->base.presentLockInit)
+        LeaveCriticalSection(&device->base.presentLock);
+
+    for (UINT i = 0u; i < drop_srv_n; i++) {
+        if (drop_srvs[i])
+            ID3D11ShaderResourceView_Release(drop_srvs[i]);
+    }
+    for (UINT i = 0u; i < drop_rtv_n; i++) {
+        if (drop_rtvs[i])
+            ID3D11RenderTargetView_Release(drop_rtvs[i]);
+    }
+}
+
+static ID3D11ShaderResourceView *a740_blit_get_srv_locked(
+    A740D11Device *device,
+    ID3D11Resource *pResource,
+    DXGI_FORMAT fmt,
+    UINT mip,
+    UINT arr,
+    UINT is_array)
+{
+    for (UINT i = 0u; i < A740_BLIT_VIEW_CACHE_SIZE; i++) {
+        A740BlitSrvCacheEntry *e = &device->blit_srv_cache[i];
+        if (e->pResource == pResource && e->srv &&
+            e->format == fmt && e->mip == mip &&
+            e->array_slice == arr && e->is_array == is_array) {
+            return e->srv;
+        }
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {0};
+    srvd.Format = fmt;
+    if (is_array) {
+        srvd.ViewDimension                  = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        srvd.Texture2DArray.MostDetailedMip = mip;
+        srvd.Texture2DArray.MipLevels       = 1;
+        srvd.Texture2DArray.FirstArraySlice = arr;
+        srvd.Texture2DArray.ArraySize       = 1;
+    } else {
+        srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MostDetailedMip = mip;
+        srvd.Texture2D.MipLevels       = 1;
+    }
+
+    ID3D11ShaderResourceView *srv = NULL;
+    HRESULT hr = ID3D11Device1_CreateShaderResourceView(device->base.pDev1, pResource, &srvd, &srv);
+    if (FAILED(hr) || !srv)
+        return NULL;
+
+    UINT slot = (device->blit_srv_cursor++) % A740_BLIT_VIEW_CACHE_SIZE;
+    A740BlitSrvCacheEntry *e = &device->blit_srv_cache[slot];
+    if (e->srv)
+        ID3D11ShaderResourceView_Release(e->srv);
+    e->pResource   = pResource;
+    e->format      = fmt;
+    e->mip         = mip;
+    e->array_slice = arr;
+    e->is_array    = is_array;
+    e->srv         = srv;
+    return srv;
+}
+
+static ID3D11RenderTargetView *a740_blit_get_rtv_locked(
+    A740D11Device *device,
+    ID3D11Resource *pResource,
+    DXGI_FORMAT fmt,
+    UINT mip,
+    UINT arr,
+    UINT is_array)
+{
+    for (UINT i = 0u; i < A740_BLIT_VIEW_CACHE_SIZE; i++) {
+        A740BlitRtvCacheEntry *e = &device->blit_rtv_cache[i];
+        if (e->pResource == pResource && e->rtv &&
+            e->format == fmt && e->mip == mip &&
+            e->array_slice == arr && e->is_array == is_array) {
+            return e->rtv;
+        }
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd = {0};
+    rtvd.Format = fmt;
+    if (is_array) {
+        rtvd.ViewDimension                  = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rtvd.Texture2DArray.MipSlice        = mip;
+        rtvd.Texture2DArray.FirstArraySlice = arr;
+        rtvd.Texture2DArray.ArraySize       = 1;
+    } else {
+        rtvd.ViewDimension      = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rtvd.Texture2D.MipSlice = mip;
+    }
+
+    ID3D11RenderTargetView *rtv = NULL;
+    HRESULT hr = ID3D11Device1_CreateRenderTargetView(device->base.pDev1, pResource, &rtvd, &rtv);
+    if (FAILED(hr) || !rtv)
+        return NULL;
+
+    UINT slot = (device->blit_rtv_cursor++) % A740_BLIT_VIEW_CACHE_SIZE;
+    A740BlitRtvCacheEntry *e = &device->blit_rtv_cache[slot];
+    if (e->rtv)
+        ID3D11RenderTargetView_Release(e->rtv);
+    e->pResource   = pResource;
+    e->format      = fmt;
+    e->mip         = mip;
+    e->array_slice = arr;
+    e->is_array    = is_array;
+    e->rtv         = rtv;
+    return rtv;
+}
+
 static HRESULT a740_dxgi_blt_stretch(
     A740D11Device *device,
     A740D11Resource *dst, UINT dst_sub,
@@ -428,42 +607,17 @@ static HRESULT a740_dxgi_blt_stretch(
     UINT src_w = src->base.Width  >> src_mip; if (!src_w) src_w = 1;
     UINT src_h = src->base.Height >> src_mip; if (!src_h) src_h = 1;
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {0};
-    srvd.Format = a740_make_view_format(src->base.Format);
-    if (src->base.ArraySize > 1u) {
-        srvd.ViewDimension                  = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        srvd.Texture2DArray.MostDetailedMip = src_mip;
-        srvd.Texture2DArray.MipLevels       = 1;
-        srvd.Texture2DArray.FirstArraySlice = src_arr;
-        srvd.Texture2DArray.ArraySize       = 1;
-    } else {
-        srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srvd.Texture2D.MostDetailedMip = src_mip;
-        srvd.Texture2D.MipLevels       = 1;
-    }
+    DXGI_FORMAT src_fmt = a740_make_view_format(src->base.Format);
+    DXGI_FORMAT dst_fmt = a740_make_view_format(dst->base.Format);
 
-    D3D11_RENDER_TARGET_VIEW_DESC rtvd = {0};
-    rtvd.Format = a740_make_view_format(dst->base.Format);
-    if (dst->base.ArraySize > 1u) {
-        rtvd.ViewDimension                  = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
-        rtvd.Texture2DArray.MipSlice        = dst_mip;
-        rtvd.Texture2DArray.FirstArraySlice = dst_arr;
-        rtvd.Texture2DArray.ArraySize       = 1;
-    } else {
-        rtvd.ViewDimension      = D3D11_RTV_DIMENSION_TEXTURE2D;
-        rtvd.Texture2D.MipSlice = dst_mip;
-    }
-
-    ID3D11ShaderResourceView *srv = NULL;
-    ID3D11RenderTargetView *rtv = NULL;
-    HRESULT hr = ID3D11Device1_CreateShaderResourceView(device->base.pDev1, src->base.pResource, &srvd, &srv);
-    if (FAILED(hr) || !srv)
-        return FAILED(hr) ? hr : E_FAIL;
-    hr = ID3D11Device1_CreateRenderTargetView(device->base.pDev1, dst->base.pResource, &rtvd, &rtv);
-    if (FAILED(hr) || !rtv) {
-        ID3D11ShaderResourceView_Release(srv);
-        return FAILED(hr) ? hr : E_FAIL;
-    }
+    ID3D11ShaderResourceView *srv = a740_blit_get_srv_locked(
+        device, src->base.pResource, src_fmt, src_mip, src_arr, (src->base.ArraySize > 1u) ? 1u : 0u);
+    if (!srv)
+        return E_FAIL;
+    ID3D11RenderTargetView *rtv = a740_blit_get_rtv_locked(
+        device, dst->base.pResource, dst_fmt, dst_mip, dst_arr, (dst->base.ArraySize > 1u) ? 1u : 0u);
+    if (!rtv)
+        return E_FAIL;
 
     ID3D11DeviceContext1 *ctx = device->base.pCtx1;
 
@@ -598,8 +752,6 @@ static HRESULT a740_dxgi_blt_stretch(
     if (old_ps) ID3D11PixelShader_Release(old_ps);
     if (old_vs) ID3D11VertexShader_Release(old_vs);
 
-    ID3D11RenderTargetView_Release(rtv);
-    ID3D11ShaderResourceView_Release(srv);
     return S_OK;
 }
 
@@ -643,9 +795,13 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
         bool need_rotate = (pArgs->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE90 ||
                             pArgs->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE180 ||
                             pArgs->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE270);
-        bool need_shader = (pArgs->Flags.Stretch || pArgs->Flags.Convert || need_rotate ||
+        /* Avoid a full-resolution 3K pixel-shader pass + state save/restore when DXGI
+         * sets Flags.Stretch on an identical 1:1 same-format non-rotating single-sample copy. */
+        bool need_shader = (pArgs->Flags.Convert || need_rotate ||
                             src_w != dst_w || src_h != dst_h ||
-                            src->base.Format != dst->base.Format);
+                            src->base.Format != dst->base.Format ||
+                            src->base.SampleDesc.Count > 1u || dst->base.SampleDesc.Count > 1u ||
+                            src->base.pResource == dst->base.pResource);
 
         bool done = false;
         if (need_shader && src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {

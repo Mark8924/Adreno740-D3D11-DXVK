@@ -1172,6 +1172,10 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
     if (device->av1_decoder_count > 0u)
         a740_video_flush_av1_for_resource(device, resource, 0u, 0xFFFFFFFFu);
 
+    /* Evict any cached DXGI blit views referencing this physical DXVK resource and
+     * retire stale primary allocation tracking BEFORE releasing pResource. */
+    a740_dxgi_evict_resource_cache(device, resource->base.pResource, resource->base.hKMAllocation);
+
     bool has_external_vk = (resource->vk_image != VK_NULL_HANDLE || resource->vk_memory != VK_NULL_HANDLE);
 
     if (resource->base.pResource) {
