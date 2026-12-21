@@ -46,6 +46,9 @@ extern "C" {
 /* Bit 24 of topazgpu_alloc::reserved[4]: producer requested UAV / VK_IMAGE_USAGE_STORAGE_BIT
  * on an optimal shared texture (consumer must match so Turnip UBWC eligibility agrees). */
 #define A740_D11_ALLOC_OPT_STORAGE_BIT (1u << 24)
+/* Linear and optimal planar textures can have renderable Y and UV views.
+ * Keep this separate from the plane offsets/pitches in reserved[2..3]. */
+#define A740_D11_ALLOC_PLANAR_RT_BIT   (1u << 25)
 
 /* Primary display-mode rotation (D3DDDI_ROTATION 1..4) in topazgpu_alloc::flags[10:8]
  * and DXGI_DDI_PRIMARY_NONPREROTATED in bit 11 (ABI-compatible with 64-byte struct). */
@@ -151,7 +154,9 @@ extern "C" {
 #define A740_DXGI_FORMAT_YUY2                     107u
 #define A740_DXGI_FORMAT_B4G4R4A4_UNORM           115u
 
-/* Portable D3D11_RESOURCE_MISC_* bits (matching d3d11.h) */
+/* Portable D3D11 bind and resource misc flags (matching d3d11.h) */
+#define A740_D3D11_BIND_RENDER_TARGET       0x20u
+#define A740_D3D11_BIND_UNORDERED_ACCESS    0x80u
 #define A740_D3D11_MISC_SHARED              0x2u
 #define A740_D3D11_MISC_SHARED_KEYEDMUTEX   0x100u
 #define A740_D3D11_MISC_SHARED_NTHANDLE     0x800u
@@ -196,11 +201,18 @@ static inline bool a740_d11_is_block_compressed(uint32_t dxgi_fmt) {
            (dxgi_fmt >= A740_DXGI_FORMAT_BC6H_TYPELESS && dxgi_fmt <= A740_DXGI_FORMAT_BC7_UNORM_SRGB);
 }
 
-static inline bool a740_d11_is_planar_yuv(uint32_t dxgi_fmt) {
+static inline bool a740_d11_has_plane_views(uint32_t dxgi_fmt) {
     return dxgi_fmt == A740_DXGI_FORMAT_NV12 ||
            dxgi_fmt == A740_DXGI_FORMAT_P010 ||
-           dxgi_fmt == A740_DXGI_FORMAT_P016 ||
-           dxgi_fmt == A740_DXGI_FORMAT_420_OPAQUE;
+           dxgi_fmt == A740_DXGI_FORMAT_P016;
+}
+
+static inline bool a740_d11_is_planar_yuv(uint32_t dxgi_fmt) {
+    return a740_d11_has_plane_views(dxgi_fmt) || dxgi_fmt == A740_DXGI_FORMAT_420_OPAQUE;
+}
+
+static inline bool a740_d11_planar_render_target(uint32_t dxgi_fmt, uint32_t bind_flags) {
+    return a740_d11_has_plane_views(dxgi_fmt) && (bind_flags & A740_D3D11_BIND_RENDER_TARGET);
 }
 
 static inline uint32_t a740_d11_dxgi_bpp_or_y_bpp(uint32_t dxgi_fmt) {
@@ -326,7 +338,7 @@ static inline bool a740_d11_is_ubwc_scanout_eligible(
     if (width < 16u || height == 0u || mip_levels != 1u || array_size != 1u || sample_count != 1u)
         return false;
     /* Disallow UAV / CPU-accessible / unsupported VidPn / non-identity rotated primaries */
-    if ((d3d11_bind_flags & 0x80u /* D3D11_BIND_UNORDERED_ACCESS */) != 0u)
+    if ((d3d11_bind_flags & A740_D3D11_BIND_UNORDERED_ACCESS) != 0u)
         return false;
     if (cpu_access_flags != 0u || vidpn > 1u || rotation > 1u)
         return false;
@@ -438,9 +450,27 @@ static inline bool a740_d11_alloc_is_optimal(const struct topazgpu_alloc *a) {
     return a && (a->reserved[0] == A740_D11_ALLOC_TAG_OPTIMAL);
 }
 
+/* Record the image usage that OpenResource cannot infer from the format. */
+static inline void a740_d11_pack_alloc_binds(struct topazgpu_alloc *a, uint32_t bind_flags) {
+    if (a740_d11_alloc_is_optimal(a) && (bind_flags & A740_D3D11_BIND_UNORDERED_ACCESS))
+        a->reserved[4] |= A740_D11_ALLOC_OPT_STORAGE_BIT;
+    if (a740_d11_planar_render_target(a->reserved[1], bind_flags))
+        a->reserved[4] |= A740_D11_ALLOC_PLANAR_RT_BIT;
+}
+
 static inline bool a740_d11_alloc_has_storage(const struct topazgpu_alloc *a) {
     return a && ((a->reserved[0] & A740_D11_ALLOC_TAG_MASK) == A740_D11_ALLOC_TAG_LINEAR) &&
            ((a->reserved[4] & A740_D11_ALLOC_OPT_STORAGE_BIT) != 0u);
+}
+
+static inline bool a740_d11_open_render_target(const struct topazgpu_alloc *a, uint32_t dxgi_fmt) {
+    if (!a740_d11_is_planar_yuv(dxgi_fmt))
+        return !a740_d11_is_block_compressed(dxgi_fmt);
+    /* Only our allocations carry bind metadata. For foreign camera BOs use
+     * the usual shared SRV+RTV import policy for viewable formats. */
+    bool tagged = (a->reserved[0] & A740_D11_ALLOC_TAG_MASK) == A740_D11_ALLOC_TAG_LINEAR;
+    return a740_d11_has_plane_views(dxgi_fmt) &&
+           (!tagged || (a->reserved[4] & A740_D11_ALLOC_PLANAR_RT_BIT));
 }
 
 static inline void a740_d11_alloc_unpack_dims(

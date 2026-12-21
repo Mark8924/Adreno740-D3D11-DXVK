@@ -156,7 +156,7 @@ static void test_optimal_shared_tiling_and_storage_bit(void) {
         55u, 0u, 8u * 1024u * 1024u, 0u, 0u, 1u, 1u, 1u, false, 0u, true));
     CHECK(a740_d11_alloc_is_optimal(&ta));
     CHECK(!a740_d11_alloc_has_storage(&ta));
-    ta.reserved[4] |= A740_D11_ALLOC_OPT_STORAGE_BIT;
+    a740_d11_pack_alloc_binds(&ta, A740_D3D11_BIND_UNORDERED_ACCESS);
     CHECK(a740_d11_alloc_has_storage(&ta));
     uint32_t m = 0, a = 0, s = 0;
     a740_d11_alloc_unpack_dims(&ta, &m, &a, &s);
@@ -187,6 +187,46 @@ static void test_optimal_shared_tiling_and_storage_bit(void) {
     CHECK(((prim.flags & TOPAZGPU_ALLOC_ROT_MASK) >> TOPAZGPU_ALLOC_ROT_SHIFT) == 0u);
     CHECK((prim.flags & TOPAZGPU_ALLOC_NONPREROT) == 0u);
     CHECK((prim.flags & TOPAZGPU_ALLOC_F_PRIMARY) != 0u);
+    g_tests_run++;
+}
+
+static void test_shared_planar_render_targets(void) {
+    const uint32_t formats[] = {
+        A740_DXGI_FORMAT_NV12, A740_DXGI_FORMAT_P010, A740_DXGI_FORMAT_P016,
+    };
+    const uint32_t srv = 0x08u, decoder = 0x200u;
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        uint32_t fmt = formats[i];
+        uint32_t pitch = fmt == A740_DXGI_FORMAT_NV12 ? 1280u : 2560u;
+        uint32_t uv_offset = pitch * 736u; /* padded camera frame */
+        struct topazgpu_alloc camera;
+        CHECK(a740_d11_pack_alloc(&camera, 1280u, 720u, pitch, fmt, 42u, 0u,
+                                  uv_offset + pitch * 360u, uv_offset, pitch,
+                                  1u, 1u, 1u, false, 0u, false));
+        struct topazgpu_alloc decode = camera;
+        a740_d11_pack_alloc_binds(&decode, decoder | srv);
+        CHECK(!a740_d11_planar_render_target(fmt, decoder | srv));
+        CHECK(!a740_d11_open_render_target(&decode, fmt));
+
+        CHECK(a740_d11_planar_render_target(fmt, srv | A740_D3D11_BIND_RENDER_TARGET));
+        a740_d11_pack_alloc_binds(&camera, srv | A740_D3D11_BIND_RENDER_TARGET);
+        CHECK(a740_d11_open_render_target(&camera, a740_d11_dxgi_from_alloc(&camera)));
+        CHECK(!a740_d11_alloc_is_optimal(&camera) && !a740_d11_alloc_has_storage(&camera));
+        CHECK(camera.reserved[2] == uv_offset && camera.reserved[3] == pitch);
+        uint32_t mips, layers, samples;
+        a740_d11_alloc_unpack_dims(&camera, &mips, &layers, &samples);
+        CHECK(mips == 1u && layers == 1u && samples == 1u);
+        CHECK(a740_d11_augment_format_support(fmt, A740_DDI_FMT_RENDERTARGET) &
+              A740_DDI_FMT_RENDERTARGET);
+    }
+
+    struct topazgpu_alloc foreign = {0};
+    foreign.format = A740_D3DDDIFMT_NV12;
+    CHECK(a740_d11_open_render_target(&foreign, a740_d11_dxgi_from_alloc(&foreign)));
+    CHECK(!a740_d11_planar_render_target(A740_DXGI_FORMAT_420_OPAQUE, A740_D3D11_BIND_RENDER_TARGET));
+    CHECK(!a740_d11_open_render_target(&foreign, A740_DXGI_FORMAT_420_OPAQUE));
+    CHECK(!a740_d11_open_render_target(&foreign, A740_DXGI_FORMAT_BC7_UNORM));
+    CHECK(a740_d11_open_render_target(&foreign, A740_DXGI_FORMAT_B8G8R8A8_UNORM));
     g_tests_run++;
 }
 
@@ -1043,6 +1083,7 @@ int main(void) {
     test_dwm_ubwc_metadata();
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
+    test_shared_planar_render_targets();
     test_format_support_and_srgb_display();
     test_p010_and_nv12_stride_and_repack();
     test_dxva_synth_h264();
