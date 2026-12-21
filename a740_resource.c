@@ -262,13 +262,14 @@ static bool a740_dxgi_to_vk_format_family(
             A740_FMT_FAMILY(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SNORM);
         case DXGI_FORMAT_A8_UNORM:
             A740_FMT_FAMILY(VK_FORMAT_R8_UNORM, VK_FORMAT_A8_UNORM);
+        /* VUID-VkImageCreateInfo-pNext-10062: list only plane-compatible
+         * formats, in the same Y/UV pairs as DXVK's DXGI format families. */
         case DXGI_FORMAT_NV12:
         case DXGI_FORMAT_420_OPAQUE:
-            A740_FMT_FAMILY(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT);
+            A740_FMT_FAMILY(VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT);
         case DXGI_FORMAT_P010:
-            A740_FMT_FAMILY(VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT);
         case DXGI_FORMAT_P016:
-            A740_FMT_FAMILY(VK_FORMAT_G16_B16R16_2PLANE_420_UNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT);
+            A740_FMT_FAMILY(VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT);
         case DXGI_FORMAT_YUY2:
             A740_FMT_FAMILY(VK_FORMAT_G8B8G8R8_422_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UINT);
         default:
@@ -304,9 +305,14 @@ static int a740_find_mem_type(A740D11Device *device, VkMemoryPropertyFlags flags
 
 static VkImageUsageFlags a740_shared_image_usage(DXGI_FORMAT fmt, UINT bind_flags) {
     if (a740_d11_is_planar_yuv((uint32_t)fmt)) {
-        return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-               VK_IMAGE_USAGE_SAMPLED_BIT;
+        /* MUTABLE_FORMAT + EXTENDED_USAGE allow color attachments through
+         * the R/RG plane views even when the parent YUV format lacks it. */
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (a740_d11_planar_render_target((uint32_t)fmt, bind_flags))
+            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        return usage;
     }
     if (fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D16_UNORM) {
         return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -933,8 +939,7 @@ VOID APIENTRY a740_create_resource(
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
         if (ubwc_active)
             ta.flags |= TOPAZGPU_ALLOC_F_UBWC;
-        if (!use_linear && (bind & D3D11_BIND_UNORDERED_ACCESS))
-            ta.reserved[4] |= A740_D11_ALLOC_OPT_STORAGE_BIT;
+        a740_d11_pack_alloc_binds(&ta, desc.BindFlags);
 
         D3DDDI_ALLOCATIONINFO2 ai = {0};
         ai.pPrivateDriverData    = &ta;
@@ -1165,7 +1170,7 @@ VOID APIENTRY a740_open_resource(
     resource->base.ArraySize     = arr;
     resource->base.SampleDesc.Count   = samples;
     resource->base.SampleDesc.Quality = 0;
-    resource->base.BindFlags     = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE;
+    resource->base.BindFlags     = D3D10_DDI_BIND_SHADER_RESOURCE;
     resource->base.MiscFlags     = D3D10_DDI_RESOURCE_MISC_SHARED;
     resource->base.IsShared      = TRUE;
     resource->base.IsPresentable = (a->flags & TOPAZGPU_ALLOC_F_PRIMARY) ? TRUE : FALSE;
@@ -1176,8 +1181,10 @@ VOID APIENTRY a740_open_resource(
     resource->is_optimal_shared  = is_opt ? TRUE : FALSE;
 
     UINT dxvk_bind = D3D11_BIND_SHADER_RESOURCE;
-    if (!a740_d11_is_planar_yuv((uint32_t)fmt) && !a740_d11_is_block_compressed((uint32_t)fmt))
+    if (a740_d11_open_render_target(a, (uint32_t)fmt)) {
+        resource->base.BindFlags |= D3D10_DDI_BIND_RENDER_TARGET;
         dxvk_bind |= D3D11_BIND_RENDER_TARGET;
+    }
     if (is_opt && a740_d11_alloc_has_storage(a))
         dxvk_bind |= D3D11_BIND_UNORDERED_ACCESS;
 
