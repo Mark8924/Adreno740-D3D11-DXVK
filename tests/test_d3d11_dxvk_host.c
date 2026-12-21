@@ -1025,6 +1025,17 @@ static void test_dwm_ubwc_metadata(void) {
     req.len = 8;
     memcpy(esc.data, &req, sizeof(req));
     CHECK(!a740_d11_ubwc_result(&esc, &exported, 3048, 2032, fmt, exported.total_bytes, &pitch));
+    /* Regression: non-primary BIND_PRESENT / BitBlt backbuffers (e.g. Unity force-d3d11-bitblt-model)
+     * must stay linear so KMD eng.c CPU Blt does not silently skip srcFlags=0x14 frames. */
+    CHECK(!a740_d11_should_try_ubwc_scanout(false, 1920u, 1080u, 1u, 1u, 1u, fmt, 0x20u, 0u, 0u, 1u));
+    CHECK(a740_d11_should_try_ubwc_scanout(true, 3048u, 2032u, 1u, 1u, 1u, fmt, 0x28u, 0u, 0u, 1u));
+    CHECK(a740_d11_should_use_linear_shared_ex(1u, 1u, 1u, fmt, true, 0u));
+    struct topazgpu_alloc bb;
+    CHECK(a740_d11_pack_alloc(&bb, 1920u, 1080u, 7680u, fmt, 42u, 0u, 1920u * 1080u * 4u,
+                              0u, 0u, 1u, 1u, 1u, false, 0u, false));
+    bb.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+    CHECK((bb.flags & TOPAZGPU_ALLOC_F_PRESENT) != 0u && (bb.flags & TOPAZGPU_ALLOC_F_UBWC) == 0u &&
+          !a740_d11_alloc_is_optimal(&bb));
     g_tests_run++;
 }
 

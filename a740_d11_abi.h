@@ -344,6 +344,19 @@ static inline bool a740_d11_is_ubwc_scanout_eligible(
     }
 }
 
+static inline bool a740_d11_should_try_ubwc_scanout(
+    bool is_primary,
+    uint32_t width, uint32_t height,
+    uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
+    uint32_t dxgi_fmt, uint32_t d3d11_bind_flags, uint32_t cpu_access_flags,
+    uint32_t vidpn, uint32_t rotation)
+{
+    return is_primary &&
+           a740_d11_is_ubwc_scanout_eligible(
+               width, height, mip_levels, array_size, sample_count,
+               dxgi_fmt, d3d11_bind_flags, cpu_access_flags, vidpn, rotation);
+}
+
 static inline bool a740_d11_should_use_linear_shared(
     uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
     uint32_t dxgi_fmt, bool is_primary_or_present)

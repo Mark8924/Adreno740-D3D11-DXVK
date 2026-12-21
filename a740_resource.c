@@ -797,8 +797,13 @@ VOID APIENTRY a740_create_resource(
             resource->base.MipLevels, resource->base.ArraySize,
             resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
             is_primary || bind_present, shared_misc);
-        bool try_ubwc_scanout = is_scanout_candidate &&
-            a740_d11_is_ubwc_scanout_eligible(
+        /* Only genuine primary allocations may opt into automatic UBWC 4.0 scanout.
+         * Non-primary BIND_PRESENT / SHARED_DISPLAYABLE backbuffers (e.g. BitBlt swapchains
+         * such as Unity force-d3d11-bitblt-model) are consumed via KMD linear CPU Blt
+         * (srcFlags=0x14 -> silently dropped by eng.c), and check_mpo_support rejects
+         * is_optimal_shared anyway. */
+        bool try_ubwc_scanout = a740_d11_should_try_ubwc_scanout(
+                is_primary,
                 resource->base.Width, resource->base.Height,
                 resource->base.MipLevels, resource->base.ArraySize,
                 resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
