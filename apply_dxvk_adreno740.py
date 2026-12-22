@@ -41,6 +41,32 @@ def main() -> None:
         raise SystemExit(f"Usage: {sys.argv[0]} <dxvk-root>")
     root = Path(sys.argv[1])
 
+    from hashlib import sha256
+    def digest(s):
+        return sha256(s.encode()).hexdigest()[:16]
+    overlay = {
+        'src/dxvk/dxvk_queue.cpp': ('0b20e2a2cb0a2e20', 'cdb52cba59323136', 'a2fa2b7792f3f204', [('    entry.submit = std::move(submitInfo);', '    entry.submit = std::move(submitInfo);\n\n    if (submissionId && m_parked && !m_borrowed && m_submitQueue.empty()\n     && !m_callback && !m_stopped.load() && m_lastError.load() == VK_SUCCESS\n     && m_device->a740Target.load(std::memory_order_relaxed) == submissionId) {\n      // Leave a counted FIFO reservation until processEntry pops it.\n      m_submitQueue.emplace();\n      m_submitQueue.back().timeline = submissionId;\n      m_borrowed = m_touched = true;\n      lock.unlock();\n      m_device->a740Inline.store(submissionId, std::memory_order_relaxed);\n      try {\n        processEntry(entry);\n      } catch (...) {\n        lock.lock();\n        markDeviceLostLocked();\n        if (!m_submitQueue.empty() && m_submitQueue.front().timeline == submissionId)\n          m_submitQueue.pop();\n        m_borrowed = false;\n        m_submitCond.notify_all();\n        m_appendCond.notify_one();\n        lock.unlock();\n        throw;\n      }\n      lock.lock();\n      m_borrowed = false;\n      if (!m_parked || !m_submitQueue.empty())\n        m_appendCond.notify_one();\n      lock.unlock();\n      return;\n    }'), ('        if (isUma && !trimmedIdle && m_submitQueue.empty() && !m_stopped.load()) {\n          if (!m_appendCond.wait_for(lock, std::chrono::seconds(5), [this] {\n            return m_stopped.load() || !m_submitQueue.empty();\n          })) {\n            lock.unlock();\n            auto& mm = m_device->m_objects.memoryManager();\n            if (mm.hasIdleCleanupPending())\n              mm.trim();\n            trimmedIdle = true;\n            continue;\n          }\n        } else {\n          m_appendCond.wait(lock, [this] {\n            return m_stopped.load() || !m_submitQueue.empty();\n          });\n        }\n\n        if (m_stopped.load())\n          return;\n\n', '        if (isUma && !trimmedIdle && m_submitQueue.empty() && !m_stopped.load()) {\n          m_touched = false;\n          m_parked = true;\n          auto wake = m_appendCond.wait_for(lock, std::chrono::seconds(5));\n          m_parked = false;\n          while (m_borrowed)\n            m_appendCond.wait(lock);\n          if (m_stopped.load())\n            return;\n          if (m_submitQueue.empty()) {\n            if (!m_touched && wake == std::cv_status::timeout) {\n              lock.unlock();\n              auto& mm = m_device->m_objects.memoryManager();\n              if (mm.hasIdleCleanupPending())\n                mm.trim();\n              trimmedIdle = true;\n            }\n            continue;\n          }\n        } else {\n          m_appendCond.wait(lock, [this] {\n            return m_stopped.load() || !m_submitQueue.empty();\n          });\n        }\n        if (m_stopped.load())\n          return;\n\n'), ('      // Submit command buffer to device.', '      processEntry(entry);\n    }\n  }\n\n  void DxvkSubmissionQueue::processEntry(DxvkSubmitEntry& entry) {\n      // Submit command buffer to device.'), ('      m_device->m_objects.memoryManager().performTimedTasks();\n    }', '      m_device->m_objects.memoryManager().performTimedTasks();'), ('          if (entry.timeline > publishedSubmission())\n            m_submitTimeline.store(entry.timeline, std::memory_order_release);\n          m_finishQueue.push(std::move(entry));\n', '          auto id = entry.timeline;\n          m_finishQueue.push(std::move(entry));\n          if (id > publishedSubmission())\n            m_submitTimeline.store(id, std::memory_order_release);\n')]),
+        'src/dxvk/dxvk_queue.h': ('e87424ea6b2df4aa', 'db0fc23faf240410', '6a83c30e0f44ec38', [('    dxvk::thread                m_submitThread;', '    bool m_parked = false, m_borrowed = false, m_touched = false;\n    void processEntry(DxvkSubmitEntry& entry);\n\n    dxvk::thread                m_submitThread;'), ('    dxvk::thread                m_submitThread;\n    dxvk::thread                m_finishThread;\n', ''), ('    void submitCmdLists();', '    dxvk::thread                m_submitThread;\n    dxvk::thread                m_finishThread;\n\n    void submitCmdLists();')]),
+        'src/dxvk/dxvk_cmdlist.h': ('c40682f746cb9891', 'c40682f746cb9891', '79ac7f18ecc6404b', [('    DxvkCommandList(DxvkDevice* device);', '    bool a740Write = false;\n    DxvkCommandList(DxvkDevice* device);'), ('      // Only images can be primaries', '      if (access == DxvkAccess::Write) {\n        if constexpr (std::is_same_v<T, DxvkImage>)\n          a740Write |= bool(object->info().shared);\n        if constexpr (std::is_same_v<T, DxvkBuffer>)\n          a740Write |= object->a740Imported;\n      }\n      // Only images can be primaries')]),
+        'src/dxvk/dxvk_cmdlist.cpp': ('29a2155c47607d23', '29a2155c47607d23', '008f66777ed15b6d', [('  void DxvkCommandList::init() {', '  void DxvkCommandList::init() {\n    a740Write = false;')]),
+        'src/dxvk/dxvk_buffer.h': ('1813004ecc03aafa', '1813004ecc03aafa', '528708ba5435b2d7', [('    const DxvkBufferCreateInfo& info() const {', '    bool a740Imported = false;\n    const DxvkBufferCreateInfo& info() const {')]),
+        'src/dxvk/dxvk_buffer.cpp': ('7485f2d11d3447d9', 'a95a5d5642f07bc6', '679887be90c8fa2d', [('    auto storage = allocator.importBufferResource(', '    a740Imported = true;\n    auto storage = allocator.importBufferResource(')]),
+        'src/dxvk/dxvk_device.cpp': ('2220141e0829174f', 'fd367f1d8bf3832c', '3d5499ef2a9752b4', [('    m_submissionQueue.submit(submitInfo, submissionId);\n\n    std::lock_guard<sync::Spinlock> statLock(m_statLock);\n    m_statCounters.merge(commandList->statCounters());', '    // Finish can reset the list as soon as it is handed off.\n    { std::lock_guard<sync::Spinlock> statLock(m_statLock);\n      m_statCounters.merge(commandList->statCounters());\n    }\n    if (submissionId && commandList->a740Write)\n      a740Written.store(submissionId, std::memory_order_relaxed);\n    m_submissionQueue.submit(submitInfo, submissionId);')]),
+        'src/dxvk/dxvk_device.h': ('59dd710c2752236b', 'c71ffe94de479cce', '6a528604643cad96', [('    uint64_t publishedSubmission() const {', '    std::atomic<uint64_t> a740Target{0}, a740Inline{0}, a740Written{0};\n\n    uint64_t publishedSubmission() const {')]),
+        'src/d3d11/d3d11_context_imm.h': ('199ccd0a21fc9cd9', '8af9c5058a54a1ff', '2898ceddfedb7861', [('    HRESULT FlushForPublication(UINT flags);', '    HRESULT FlushForPublication(UINT flags, bool ddi);\n    struct FlushStats {\n      unsigned dirty=0, inflight=0, other=0, skip=0, fused=0, failed=0, submits=0;\n      uint64_t syncNs=0, fusedNs=0;\n    };\n    std::atomic<uint64_t> flushCount{0};\n    FlushStats flushStats;\n')]),
+    }
+    done = set()
+    for name,(raw,mid,out,_) in overlay.items():
+        path = root/name
+        h = digest(path.read_bytes().decode())
+        if h == out:
+            done.add(path)
+        elif h not in (raw,mid):
+            raise RuntimeError(f'P4 wrong input {path} {h}')
+    def replace_once(path, old, new, label):
+        if path not in done:
+            globals()['replace_once'](path, old, new, label)
+
     # 1. Enable GPU YCbCr -> RGB matrix for 10-bit P010 / 16-bit P016 video surfaces
     replace_once(
         root / "src/d3d11/d3d11_video.cpp",
@@ -1871,6 +1897,21 @@ def main() -> None:
         "  }\n",
         "dxvk_buffer.cpp: throw DxvkError on NULL imported storage in DxvkBuffer ctor",
     )
+
+    for name,(_,mid,out,edits) in overlay.items():
+        path = root/name
+        if path in done:
+            continue
+        s = path.read_bytes().decode()
+        if digest(s) != mid:
+            raise RuntimeError(f'P4 wrong intermediate {path}')
+        for a,b in edits:
+            if s.count(a) != 1:
+                raise RuntimeError(f'P4 anchor {path}')
+            s = s.replace(a,b)
+        if digest(s) != out:
+            raise RuntimeError(f'P4 wrong output {path}')
+        path.write_bytes(s.encode())
 
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 

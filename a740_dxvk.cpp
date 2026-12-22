@@ -17,25 +17,77 @@
 #include <dxgi_factory.h>
 #include <dxgi_adapter.h>
 
+extern "C" void a740_d11_log(const char*, const char*, ...);
+
 namespace dxvk {
 
-HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags) {
-  auto lock = LockContext();
-  // Sample the submit timeline before status. The GPU callback fence is
-  // unrelated to publication, and Signal() can leave only a pending ID.
-  uint64_t published = m_device->publishedSubmission();
-  switch (a740_flush_action(flags, GetPendingCsChunks() != 0, m_submissionId,
-                            published, m_device->getDeviceStatus() != VK_SUCCESS)) {
-    case A740_FLUSH_LOST:     return DXGI_ERROR_DEVICE_REMOVED;
-    case A740_FLUSH_SKIP:     return S_FALSE;
-    case A740_FLUSH_COMPLETE: return S_OK;
-    case A740_FLUSH_WAIT:     m_device->waitForSubmission(m_submissionId); break;
-    case A740_FLUSH_SUBMIT:   ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true); break;
-  }
+HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags, bool ddi) {
+  auto start = ddi ? high_resolution_clock::now() : high_resolution_clock::time_point();
+  FlushStats report;
+  uint64_t count = 0;
+  HRESULT hr = S_OK;
+  {
+    auto lock = LockContext();
+    auto pub = m_device->publishedSubmission();
+    auto prior = m_submissionId;
+    auto act = a740_flush_action(flags, GetPendingCsChunks() != 0, prior,
+                                pub, m_device->getDeviceStatus() != VK_SUCCESS);
+    bool submit = act == A740_FLUSH_SUBMIT;
+    bool sync = submit || act == A740_FLUSH_WAIT;
+    if (act == A740_FLUSH_LOST)
+      hr = DXGI_ERROR_DEVICE_REMOVED;
+    else if (act == A740_FLUSH_SKIP)
+      hr = S_FALSE;
+    else if (sync) {
+      if (submit) {
+        if (ddi && !(flags & ~A740_D11_FLUSH_UNLESS_NO_COMMANDS))
+          m_device->a740Target.store(prior + 1, std::memory_order_relaxed);
+        ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+      } else {
+        m_device->waitForSubmission(prior);
+      }
+      auto done = m_device->publishedSubmission();
+      if (done == UINT64_MAX || done < m_submissionId || m_device->getDeviceStatus() != VK_SUCCESS)
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if (!ddi)
+      return hr;
 
-  published = m_device->publishedSubmission();
-  return published != UINT64_MAX && published >= m_submissionId &&
-         m_device->getDeviceStatus() == VK_SUCCESS ? S_OK : DXGI_ERROR_DEVICE_REMOVED;
+    auto& s = flushStats;
+    if (FAILED(hr)) {
+      s.failed++;
+    } else if (!sync) {
+      s.skip++;
+    } else {
+      auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        high_resolution_clock::now() - start).count();
+      s.syncNs += ns;
+      s.submits += submit;
+      auto last = m_device->a740Written.load(std::memory_order_relaxed);
+      if (last > prior) s.dirty++;
+      else if (last > pub) s.inflight++;
+      else s.other++;
+      if (submit && m_device->a740Inline.load(std::memory_order_relaxed) == m_submissionId) {
+        s.fused++;
+        s.fusedNs += ns;
+      }
+    }
+    count = flushCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count % 600)
+      return hr;
+    report = s;
+    s = {};
+  }
+  auto& s = report;
+  unsigned n = s.dirty + s.inflight + s.other;
+  a740_d11_log("FLUSH", "ctx=%p total=%llu window=600 sync_shared_dirty=%u "
+    "sync_shared_inflight=%u sync_unmarked=%u async_private=0 skipped=%u "
+    "failed=%u submits=%u inline=%u avg_sync_us=%u avg_inline_us=%u",
+    static_cast<void*>(this), static_cast<unsigned long long>(count),
+    s.dirty, s.inflight, s.other, s.skip, s.failed, s.submits, s.fused,
+    unsigned(n ? s.syncNs / n / 1000 : 0),
+    unsigned(s.fused ? s.fusedNs / s.fused / 1000 : 0));
+  return hr;
 }
 
 struct A740DxvkVideoBridge {
@@ -274,18 +326,25 @@ HRESULT DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImage(
         device, pDesc, vkImage, FALSE, FALSE, ppTexture2D);
 }
 
+static HRESULT publish740(ID3D11Device1*, UINT, bool);
+
 HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
 {
-    return DXVK_FlushRenderingCommands(device, 0);
+    return publish740(device, 0, false);
 }
 
 HRESULT DXVK_FlushRenderingCommands(ID3D11Device1 *device, UINT flags)
+{
+    return publish740(device, flags, true);
+}
+
+static HRESULT publish740(ID3D11Device1 *device, UINT flags, bool ddi)
 {
     if (!device)
         return E_INVALIDARG;
     try {
         auto *immCtx = static_cast<dxvk::D3D11Device *>(device)->GetContext();
-        return immCtx ? immCtx->FlushForPublication(flags) : E_FAIL;
+        return immCtx ? immCtx->FlushForPublication(flags, ddi) : E_FAIL;
     } catch (const dxvk::DxvkError &e) {
         dxvk::Logger::err(e.message());
         return E_FAIL;
@@ -296,7 +355,7 @@ HRESULT DXVK_FlushRenderingCommands(ID3D11Device1 *device, UINT flags)
  * Release the immediate context lock before waiting for the finish FIFO. */
 HRESULT DXVK_DrainRenderingCommands(ID3D11Device1 *device)
 {
-    HRESULT hr = DXVK_FlushRenderingCommands(device, 0);
+    HRESULT hr = publish740(device, 0, false);
     if (FAILED(hr))
         return hr;
     auto dxvkDev = static_cast<dxvk::D3D11Device *>(device)->GetDXVKDevice();

@@ -114,7 +114,6 @@ typedef struct A740D11Device {
     ID3D11VideoContext      *pVideoCtx;
     ID3D11VideoContext1     *pVideoCtx1;
     ID3D11PixelShader       *pBlitPSRot;
-    volatile LONG            has_shared_resources;
 
     /* Per-device deferred retirement queue for external VkImage/VkDeviceMemory
      * keyed by base.pPresentFence timeline values (zero CPU-idle stalls on DestroyResource). */
@@ -122,7 +121,7 @@ typedef struct A740D11Device {
     BOOL                     retire_lock_init;
     A740D11RetiredVk        *retired_head;
     A740D11RetiredVk        *retired_tail;
-    UINT                     retired_count;
+    volatile LONG            retired_count;
 
     /* Track distinct primary allocations presented on this device so multi-buffer
      * flip chains that alternate primary handles directly (e.g. DWM's 3-buffer

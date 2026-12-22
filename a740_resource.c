@@ -992,7 +992,6 @@ VOID APIENTRY a740_create_resource(
             return;
         }
 
-        InterlockedExchange(&device->has_shared_resources, 1);
         resource->base.pResource = (ID3D11Resource *)tex;
         if (is_primary || bind_present) {
             A740_INFO("CreateResource(present): %ux%u fmt=%u bind=0x%x misc=0x%x prim=%d lin=%d bo=%u alloc=0x%x pitch=%u",
@@ -1276,7 +1275,6 @@ VOID APIENTRY a740_open_resource(
             resource->is_resident = TRUE;
     }
 
-    InterlockedExchange(&device->has_shared_resources, 1);
     resource->base.pResource = (ID3D11Resource *)tex;
 }
 
@@ -1308,8 +1306,8 @@ void a740_reap_retired_vk(A740D11Device *device, BOOL force_drain) {
                 device->retired_head = next;
             if (cur == device->retired_tail)
                 device->retired_tail = prev;
-            if (device->retired_count > 0u)
-                device->retired_count--;
+            if (InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
+                InterlockedDecrement(&device->retired_count);
 
             cur->next = NULL;
             if (ready_tail)
@@ -1388,17 +1386,14 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
                     else
                         device->retired_head = item;
                     device->retired_tail = item;
-                    UINT pending = ++device->retired_count;
+                    LONG pending = InterlockedIncrement(&device->retired_count);
                     LeaveCriticalSection(&device->retire_lock);
 
-                    /* Bounded VRAM backpressure if an app destroys >=16 shared textures
-                     * without presenting or flushing: kick the submission queue and reap. */
-                    if (pending >= 16u) {
-                        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
-                            tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
-                        else
-                            a740_reap_retired_vk(device, FALSE);
-                    }
+                    /* Publish Signal before KMT deallocation. Retire on GPU completion. */
+                    if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
+                        tritonSetError(&device->base, (HRESULT)0x88760870L);
+                    else if (pending >= 16)
+                        a740_reap_retired_vk(device, FALSE);
                     deferred = true;
                 } else {
                     free(item);
@@ -1430,7 +1425,7 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
                 else
                     device->retired_head = item;
                 device->retired_tail = item;
-                device->retired_count++;
+                InterlockedIncrement(&device->retired_count);
                 LeaveCriticalSection(&device->retire_lock);
             }
         }

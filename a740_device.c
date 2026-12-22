@@ -42,20 +42,12 @@ SIZE_T APIENTRY a740_calc_device_size(
     return sizeof(A740D11Device) > min_sz ? sizeof(A740D11Device) : min_sz;
 }
 
-/* Shared surfaces need vkQueueSubmit to return and stamp Bo->LastFence.
- * Preserve the ordinary private-context Flush path for unflagged calls. */
+/* DDI publication must survive suspension of the calling process. */
 static BOOL a740_flush_context_impl(A740D11Device *device, UINT flags) {
     if (!device || !device->base.pCtx1 || !device->base.pDev1)
         return FALSE;
 
-    HRESULT hr;
-    if (flags || InterlockedCompareExchange(&device->has_shared_resources, 0, 0)) {
-        hr = DXVK_FlushRenderingCommands(device->base.pDev1, flags);
-    } else {
-        hr = ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1);
-        if (SUCCEEDED(hr))
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-    }
+    HRESULT hr = DXVK_FlushRenderingCommands(device->base.pDev1, flags);
     /* Trim is independent of UNLESS_NO_COMMANDS, including S_FALSE. */
     if (SUCCEEDED(hr) && a740_flush_trim_requested(flags))
         DXVK_TrimMemory(device->base.pDev1);
@@ -63,7 +55,7 @@ static BOOL a740_flush_context_impl(A740D11Device *device, UINT flags) {
         tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
         return FALSE;
     }
-    if (device->retired_count > 0u)
+    if (InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
         a740_reap_retired_vk(device, FALSE);
     tritonPerformAmortizedProcessing(&device->base);
     return hr == S_OK;
@@ -196,7 +188,7 @@ static VOID APIENTRY a740_release_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HR
         }
     }
     a740_dispatch_sync_token(device, hSync, TRUE, !dev_removed);
-    if (!dev_removed && device->retired_count > 0u)
+    if (!dev_removed && InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
         a740_reap_retired_vk(device, FALSE);
 }
 
@@ -606,7 +598,7 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
 
         /* Drain deferred external VkImage/VkDeviceMemory retirements completely before
          * releasing DXVK device/fence or destroying VkInstance. */
-        if (device->retire_lock_init && device->retired_count > 0u) {
+        if (device->retire_lock_init && InterlockedCompareExchange(&device->retired_count, 0, 0) > 0) {
             if (device->base.pDev1 && SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
                 if (FAILED(a740_sync_gpu_done(device)) &&
                     FAILED(DXVK_DrainRenderingCommands(device->base.pDev1)))

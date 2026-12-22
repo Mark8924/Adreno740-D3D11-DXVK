@@ -288,7 +288,7 @@ static HRESULT a740_dxgi_present_common(
         return hr;
     }
 
-    if (device->retired_count > 0u)
+    if (InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
         a740_reap_retired_vk(device, FALSE);
 
     tritonPerformAmortizedProcessing(&device->base);
@@ -834,7 +834,7 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
         /* Redirected/shared BitBlt present relies on KMD Bo->LastFence ordering (run_ahead=1);
          * direct primary Blt-Present drains before returning to GDI scanout. */
         hr = dst->base.IsPresentable ? a740_sync_gpu_done(device) : a740_sync_gpu_paced(device, 1u);
-    } else if (dst->base.IsShared) {
+    } else {
         /* Publish Bo->LastFence before returning the shared surface. */
         hr = DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
     }
@@ -1317,7 +1317,7 @@ HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pA
         }
         InterlockedDecrement(&device->base.presentInFlight);
         if (SUCCEEDED(hr)) {
-            if (device->retired_count > 0u)
+            if (InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
                 a740_reap_retired_vk(device, FALSE);
             tritonPerformAmortizedProcessing(&device->base);
         }
@@ -1409,7 +1409,7 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         }
         InterlockedDecrement(&device->base.presentInFlight);
         if (SUCCEEDED(hr)) {
-            if (device->retired_count > 0u)
+            if (InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
                 a740_reap_retired_vk(device, FALSE);
             tritonPerformAmortizedProcessing(&device->base);
         }
@@ -1449,7 +1449,7 @@ HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *
         }
         InterlockedDecrement(&device->base.presentInFlight);
         if (SUCCEEDED(hr)) {
-            if (device->retired_count > 0u)
+            if (InterlockedCompareExchange(&device->retired_count, 0, 0) > 0)
                 a740_reap_retired_vk(device, FALSE);
             tritonPerformAmortizedProcessing(&device->base);
         }
