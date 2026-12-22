@@ -32,6 +32,8 @@ HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags, bool ddi) {
     auto prior = m_submissionId;
     auto act = a740_flush_action(flags, GetPendingCsChunks() != 0, prior,
                                 pub, m_device->getDeviceStatus() != VK_SUCCESS);
+    FlushProbe probe;
+    uint64_t execNs = 0;
     bool submit = act == A740_FLUSH_SUBMIT;
     bool sync = submit || act == A740_FLUSH_WAIT;
     if (act == A740_FLUSH_LOST)
@@ -40,11 +42,30 @@ HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags, bool ddi) {
       hr = S_FALSE;
     else if (sync) {
       if (submit) {
-        if (ddi && !(flags & ~A740_D11_FLUSH_UNLESS_NO_COMMANDS))
-          m_device->a740Target.store(prior + 1, std::memory_order_relaxed);
-        ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+        if (ddi) {
+          struct ClearTarget {
+            std::atomic<uint64_t>& target;
+            ~ClearTarget() { target.store(0, std::memory_order_relaxed); }
+          } clear{m_device->a740Target};
+          probe.fuse = !(flags & ~A740_D11_FLUSH_UNLESS_NO_COMMANDS);
+          auto t = high_resolution_clock::now();
+          try {
+            ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true, &probe);
+          } catch (...) {
+            // Recording/dispatch may already have allocated a submission ID.
+            m_device->markDeviceLost();
+          }
+          execNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            high_resolution_clock::now() - t).count();
+        } else {
+          ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+        }
       } else {
+        auto t = ddi ? high_resolution_clock::now() : start;
         m_device->waitForSubmission(prior);
+        if (ddi)
+          probe.waitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            high_resolution_clock::now() - t).count();
       }
       auto done = m_device->publishedSubmission();
       if (done == UINT64_MAX || done < m_submissionId || m_device->getDeviceStatus() != VK_SUCCESS)
@@ -63,6 +84,12 @@ HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags, bool ddi) {
         high_resolution_clock::now() - start).count();
       s.syncNs += ns;
       s.submits += submit;
+      s.waitNs += probe.waitNs;
+      if (submit) {
+        s.cs[probe.reason]++;
+        s.execNs += execNs;
+        s.csNs += probe.csNs;
+      }
       auto last = m_device->a740Written.load(std::memory_order_relaxed);
       if (last > prior) s.dirty++;
       else if (last > pub) s.inflight++;
@@ -82,11 +109,21 @@ HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags, bool ddi) {
   unsigned n = s.dirty + s.inflight + s.other;
   a740_d11_log("FLUSH", "ctx=%p total=%llu window=600 sync_shared_dirty=%u "
     "sync_shared_inflight=%u sync_unmarked=%u async_private=0 skipped=%u "
-    "failed=%u submits=%u inline=%u avg_sync_us=%u avg_inline_us=%u",
+    "failed=%u submits=%u inline=%u avg_sync_us=%u avg_inline_us=%u "
+    "cs_inline=%u cs_miss_unparked=%u cs_miss_busy=%u cs_miss_ord=%u "
+    "cs_miss_hp=%u cs_miss_seq=%u cs_miss_other=%u avg_exec_us=%u "
+    "avg_wait_us=%u avg_cs_inline_us=%u",
     static_cast<void*>(this), static_cast<unsigned long long>(count),
     s.dirty, s.inflight, s.other, s.skip, s.failed, s.submits, s.fused,
     unsigned(n ? s.syncNs / n / 1000 : 0),
-    unsigned(s.fused ? s.fusedNs / s.fused / 1000 : 0));
+    unsigned(s.fused ? s.fusedNs / s.fused / 1000 : 0),
+    s.cs[DxvkCsThread::CsInline], s.cs[DxvkCsThread::CsUnparked],
+    s.cs[DxvkCsThread::CsBusy], s.cs[DxvkCsThread::CsOrdNonempty],
+    s.cs[DxvkCsThread::CsHpNonempty], s.cs[DxvkCsThread::CsSeqBehind],
+    s.cs[DxvkCsThread::CsOther],
+    unsigned(s.submits ? s.execNs / s.submits / 1000 : 0),
+    unsigned(n ? s.waitNs / n / 1000 : 0),
+    unsigned(s.cs[DxvkCsThread::CsInline] ? s.csNs / s.cs[DxvkCsThread::CsInline] / 1000 : 0));
   return hr;
 }
 

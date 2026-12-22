@@ -55,6 +55,243 @@ def main() -> None:
         'src/dxvk/dxvk_device.h': ('59dd710c2752236b', 'c71ffe94de479cce', '6a528604643cad96', [('    uint64_t publishedSubmission() const {', '    std::atomic<uint64_t> a740Target{0}, a740Inline{0}, a740Written{0};\n\n    uint64_t publishedSubmission() const {')]),
         'src/d3d11/d3d11_context_imm.h': ('199ccd0a21fc9cd9', '8af9c5058a54a1ff', '2898ceddfedb7861', [('    HRESULT FlushForPublication(UINT flags);', '    HRESULT FlushForPublication(UINT flags, bool ddi);\n    struct FlushStats {\n      unsigned dirty=0, inflight=0, other=0, skip=0, fused=0, failed=0, submits=0;\n      uint64_t syncNs=0, fusedNs=0;\n    };\n    std::atomic<uint64_t> flushCount{0};\n    FlushStats flushStats;\n')]),
     }
+    # P5: extend the P4 header overlay, including upgrades from completed P4.
+    imm = 'src/d3d11/d3d11_context_imm.h'
+    raw, mid, old, base = overlay[imm]
+    upgrade = digest((root/imm).read_bytes().decode()) == old
+    if upgrade:
+        mid, base = old, []
+    overlay[imm] = (raw, mid, '0f4f2424c2b40468', base + [
+        ('      uint64_t syncNs=0, fusedNs=0;', """      uint64_t syncNs=0, fusedNs=0, execNs=0, waitNs=0, csNs=0;
+      unsigned cs[DxvkCsThread::CsReasonCount] = {};
+    };
+    struct FlushProbe {
+      bool fuse = false;
+      uint8_t reason = DxvkCsThread::CsOther;
+      uint64_t waitNs = 0, csNs = 0;"""),
+        ('            BOOL                        Synchronize);',
+         '            BOOL                        Synchronize,\n            FlushProbe*                 probe = nullptr);'),
+        ('      return m_multithread.AcquireLock();',
+         '      m_csThread.checkNotBorrower();\n      return m_multithread.AcquireLock();'),
+    ])
+    overlay['src/dxvk/dxvk_cs.h'] = ('af4ca3749a3eba1d', '0b67f3c39e77f0dc', '74ac703f76d2bac6', [
+        ('    ~DxvkCsThread();', """    ~DxvkCsThread();
+
+    enum InlineReason : uint8_t {
+      CsInline, CsUnparked, CsBusy, CsOrdNonempty, CsHpNonempty,
+      CsSeqBehind, CsOther, CsReasonCount
+    };
+
+    // Zero: caller retains the chunk. Nonzero: consumed, even on device loss.
+    uint64_t tryDispatchInline(DxvkCsChunkRef&& chunk, uint8_t* missReason = nullptr);
+
+    void checkNotBorrower() const {
+      if (unlikely(s_inline == this))
+        throw DxvkError("Reentrant CS wait or immediate context access");
+    }"""),
+        ('    dxvk::thread                m_thread;', """    bool m_parked = false, m_borrowed = false, m_touched = false;
+    inline static thread_local const DxvkCsThread* s_inline = nullptr;
+    void failCs();
+    dxvk::thread                m_thread;"""),
+    ])
+    overlay['src/dxvk/dxvk_cs.cpp'] = ('a336e033437dd671', '1bcc6e3bcd718503', 'b8c6c577743db850', [
+        # A throwing command must leave reset() a valid, undestroyed suffix.
+        ('        cmd->exec(ctx);\n        cmd->~DxvkCsCmd();',
+         '        cmd->exec(ctx);\n        m_head = next;\n        cmd->~DxvkCsCmd();'),
+        ('    m_chunks.push_back(chunk);', """    try {
+      m_chunks.push_back(chunk);
+    } catch (...) {
+      delete chunk; // Recycling is optional, including during unwinding.
+    }"""),
+        ('  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {', """  void DxvkCsThread::failCs() {
+    m_device->markDeviceLost();
+    std::vector<DxvkCsQueuedChunk> ordered, high;
+    {
+      std::lock_guard lock(m_mutex);
+      m_failed.store(true);
+      ordered.swap(m_queueOrdered.queue);
+      high.swap(m_queueHighPrio.queue);
+      m_hasHighPrio.store(false);
+    }
+    {
+      std::lock_guard lock(m_counterMutex);
+      m_seqOrdered.store(~0ull);
+      m_seqHighPrio.store(~0ull);
+    }
+    m_condOnSync.notify_all();
+    // Destroy queued references outside both locks.
+  }
+
+
+  uint64_t DxvkCsThread::tryDispatchInline(DxvkCsChunkRef&& chunk, uint8_t* missReason) {
+    std::unique_lock<dxvk::mutex> lock(m_mutex);
+    InlineReason reason = CsInline;
+    if (!chunk || chunk->empty() || m_stopped.load() || m_failed.load())
+      reason = CsOther;
+    else if (m_borrowed || s_inline)
+      reason = CsBusy;
+    else if (!m_parked)
+      reason = CsUnparked;
+    else if (!m_queueOrdered.queue.empty())
+      reason = CsOrdNonempty;
+    else if (!m_queueHighPrio.queue.empty() || m_hasHighPrio.load())
+      reason = CsHpNonempty;
+    else if (m_seqOrdered.load() != m_queueOrdered.seqDispatch)
+      reason = CsSeqBehind;
+
+    if (missReason)
+      *missReason = reason;
+    if (reason != CsInline)
+      return 0;
+
+    const auto seq = ++m_queueOrdered.seqDispatch;
+    m_borrowed = m_touched = true;
+    lock.unlock();
+
+    s_inline = this;
+    try {
+      m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+      chunk->executeAll(m_context.ptr());
+      {
+        std::lock_guard counter(m_counterMutex);
+        m_seqOrdered.store(seq);
+      }
+      m_condOnSync.notify_all();
+    } catch (const DxvkError&) {
+      failCs();
+    } catch (...) {
+      failCs();
+    }
+    chunk = DxvkCsChunkRef();
+    s_inline = nullptr;
+
+    lock.lock();
+    m_borrowed = false;
+    if (!m_parked || !m_queueOrdered.queue.empty() || !m_queueHighPrio.queue.empty()
+     || m_stopped.load() || m_failed.load())
+      m_condOnAdd.notify_one();
+    return seq;
+  }
+
+
+  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
+    checkNotBorrower();"""),
+        ('      if (wake)\n        m_condOnAdd.notify_one();',
+         '      if (wake && m_parked)\n        m_condOnAdd.notify_one();'),
+        ('    uint64_t timeline = 0u;', """    if (synchronize)
+      checkNotBorrower();
+    uint64_t timeline = 0u;"""),
+        ('      auto& q = getQueue(queue);', """      bool wake = m_parked && m_queueOrdered.queue.empty() && m_queueHighPrio.queue.empty();
+      auto& q = getQueue(queue);"""),
+        ('      m_condOnAdd.notify_one();\n\n      if (queue ==',
+         '      if (wake)\n        m_condOnAdd.notify_one();\n\n      if (queue =='),
+        ("""      // We don't need to lock the queue here, if synchronization
+      // happens while another thread is submitting then there is
+      // an inherent race anyway
+      if (seq == SynchronizeAll)
+        seq = m_queueOrdered.seqDispatch;""", """      if (seq == SynchronizeAll) {
+        std::lock_guard lock(m_mutex);
+        seq = m_queueOrdered.seqDispatch;
+      }
+      if (seq <= m_seqOrdered.load())
+        return;
+      checkNotBorrower();"""),
+        ("""          auto pred = [this] { return
+              !m_queueOrdered.queue.empty()
+              || !m_queueHighPrio.queue.empty()
+              || m_stopped.load();
+          };
+
+          if (unlikely(!pred())) {
+            auto t0 = dxvk::high_resolution_clock::now();
+
+            m_condOnAdd.wait(lock, [&] {
+              return pred();
+            });
+
+            auto t1 = dxvk::high_resolution_clock::now();
+            m_device->addStatCtr(DxvkStatCounter::CsIdleTicks, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+          }""", """          if (m_stopped.load() || m_failed.load())
+            return;
+          while (m_queueOrdered.queue.empty() && m_queueHighPrio.queue.empty()) {
+            auto t0 = dxvk::high_resolution_clock::now();
+            m_touched = false;
+            m_parked = true;
+            m_condOnAdd.wait(lock);
+            m_parked = false;
+            while (m_borrowed)
+              m_condOnAdd.wait(lock);
+            if (m_stopped.load() || m_failed.load())
+              return;
+            if (!m_touched) {
+              auto dt = dxvk::high_resolution_clock::now() - t0;
+              m_device->addStatCtr(DxvkStatCounter::CsIdleTicks,
+                std::chrono::duration_cast<std::chrono::microseconds>(dt).count());
+            }
+          }"""),
+        ("""      m_device->markDeviceLost();
+    } catch (...) {
+      Logger::err("Unknown exception on CS thread!");
+      m_device->markDeviceLost();
+    }
+
+    ordered.clear();
+    highPrio.clear();
+
+    if (!m_stopped.load()) {
+      { std::unique_lock<dxvk::mutex> lock(m_mutex);
+        m_failed.store(true);
+        m_queueOrdered.queue.clear();
+        m_queueHighPrio.queue.clear();
+      }
+      { std::lock_guard lock(m_counterMutex);
+        m_seqOrdered.store(~0ull);
+        m_seqHighPrio.store(~0ull);
+        m_condOnSync.notify_all();
+      }
+    }""", """      failCs();
+    } catch (...) {
+      Logger::err("Unknown exception on CS thread!");
+      failCs();
+    }"""),
+    ])
+    overlay['src/d3d11/d3d11_context_imm.cpp'] = ('ad625bb294c6a2f3', 'ad625bb294c6a2f3', '1b366a674d6f359e', [
+        ('          BOOL                        Synchronize) {\n    // Exit early', """          BOOL                        Synchronize,
+          FlushProbe*                 probe) {
+    m_csThread.checkNotBorrower();
+    auto wait = [this, probe] (uint64_t id) {
+      using Clock = dxvk::high_resolution_clock;
+      auto t = probe ? Clock::now() : Clock::time_point();
+      m_device->waitForSubmission(id);
+      if (probe)
+        probe->waitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count();
+    };
+    // Exit early"""),
+        ('        m_device->waitForSubmission(m_submissionId);', '        wait(m_submissionId);'),
+        ('      m_device->waitForSubmission(submissionId);', '      wait(submissionId);'),
+        ('    FlushCsChunk();\n\n    // Notify flush tracker', """    if (probe && !m_csChunk->empty()) {
+      // Only the final EmitCs<false> has completed. Overflow went through EmitCsChunk.
+      m_csData = nullptr;
+      m_csDataType = D3D11CmdType::None;
+      m_parent->FlushInitCommands();
+      auto chunk = std::exchange(m_csChunk, AllocCsChunk());
+      if (probe->fuse)
+        m_device->a740Target.store(submissionId, std::memory_order_relaxed);
+      auto t = dxvk::high_resolution_clock::now();
+      auto seq = m_csThread.tryDispatchInline(std::move(chunk), &probe->reason);
+      if (seq) {
+        probe->csNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+          dxvk::high_resolution_clock::now() - t).count();
+        m_csSeqNum = seq;
+      } else {
+        m_csSeqNum = m_csThread.dispatchChunk(std::move(chunk));
+      }
+    } else {
+      FlushCsChunk();
+    }
+
+    // Notify flush tracker"""),
+    ])
     done = set()
     for name,(raw,mid,out,_) in overlay.items():
         path = root/name
@@ -64,7 +301,7 @@ def main() -> None:
         elif h not in (raw,mid):
             raise RuntimeError(f'P4 wrong input {path} {h}')
     def replace_once(path, old, new, label):
-        if path not in done:
+        if path not in done and not (upgrade and path == root/imm):
             globals()['replace_once'](path, old, new, label)
 
     # 1. Enable GPU YCbCr -> RGB matrix for 10-bit P010 / 16-bit P016 video surfaces
