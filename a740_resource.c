@@ -516,7 +516,7 @@ static HRESULT a740_create_or_import_vk_image(
     return S_OK;
 }
 
-static void a740_upload_initial_subresources(
+static HRESULT a740_upload_initial_subresources(
     A740D11Device *device, ID3D11Resource *res,
     const D3D11_SUBRESOURCE_DATA *init_data, size_t count)
 {
@@ -525,8 +525,7 @@ static void a740_upload_initial_subresources(
             device->base.pCtx1, res, (UINT)i, NULL,
             init_data[i].pSysMem, init_data[i].SysMemPitch, init_data[i].SysMemSlicePitch);
     }
-    if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
-        ID3D11DeviceContext1_Flush(device->base.pCtx1);
+    return DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
 }
 
 static uint32_t a740_ddi_shared_misc_flags(UINT ddi_misc) {
@@ -1003,9 +1002,13 @@ VOID APIENTRY a740_create_resource(
                       gem_bo, (unsigned)ai.hAllocation, pitch0);
         }
         if (init_data) {
-            a740_upload_initial_subresources(device, resource->base.pResource, init_data,
-                                             (size_t)desc.MipLevels * (size_t)desc.ArraySize);
+            hr = a740_upload_initial_subresources(device, resource->base.pResource, init_data,
+                                                   (size_t)desc.MipLevels * (size_t)desc.ArraySize);
             free(init_data);
+            if (FAILED(hr)) {
+                a740_destroy_resource(hDevice, hResource);
+                tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
+            }
         }
         return;
     }
@@ -1286,6 +1289,8 @@ void a740_reap_retired_vk(A740D11Device *device, BOOL force_drain) {
         if (!device->base.pPresentFence)
             return;
         completed = ID3D11Fence_GetCompletedValue(device->base.pPresentFence);
+        if (completed == UINT64_MAX)
+            return; /* Device loss is not evidence of completion. */
     }
 
     A740D11RetiredVk *ready_head = NULL;
@@ -1389,8 +1394,10 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
                     /* Bounded VRAM backpressure if an app destroys >=16 shared textures
                      * without presenting or flushing: kick the submission queue and reap. */
                     if (pending >= 16u) {
-                        (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
-                        a740_reap_retired_vk(device, FALSE);
+                        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
+                            tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
+                        else
+                            a740_reap_retired_vk(device, FALSE);
                     }
                     deferred = true;
                 } else {
@@ -1400,8 +1407,9 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
         }
         if (!deferred && device->base.pDev1 &&
             SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-            (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
-            (void)a740_sync_gpu_done(device);
+            if (FAILED(a740_sync_gpu_done(device)) &&
+                FAILED(DXVK_DrainRenderingCommands(device->base.pDev1)))
+                tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
         } else if (!deferred && device->retire_lock_init &&
                    device->base.pDev1 &&
                    FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "a740_d11_abi.h"
+
 #include <d3d11_buffer.h>
 #include <d3d11_context_imm.h>
 #include <d3d11_device.h>
@@ -16,6 +18,25 @@
 #include <dxgi_adapter.h>
 
 namespace dxvk {
+
+HRESULT D3D11ImmediateContext::FlushForPublication(UINT flags) {
+  auto lock = LockContext();
+  // Sample the submit timeline before status. The GPU callback fence is
+  // unrelated to publication, and Signal() can leave only a pending ID.
+  uint64_t published = m_device->publishedSubmission();
+  switch (a740_flush_action(flags, GetPendingCsChunks() != 0, m_submissionId,
+                            published, m_device->getDeviceStatus() != VK_SUCCESS)) {
+    case A740_FLUSH_LOST:     return DXGI_ERROR_DEVICE_REMOVED;
+    case A740_FLUSH_SKIP:     return S_FALSE;
+    case A740_FLUSH_COMPLETE: return S_OK;
+    case A740_FLUSH_WAIT:     m_device->waitForSubmission(m_submissionId); break;
+    case A740_FLUSH_SUBMIT:   ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true); break;
+  }
+
+  published = m_device->publishedSubmission();
+  return published != UINT64_MAX && published >= m_submissionId &&
+         m_device->getDeviceStatus() == VK_SUCCESS ? S_OK : DXGI_ERROR_DEVICE_REMOVED;
+}
 
 struct A740DxvkVideoBridge {
   static HRESULT ImportVideoBuffer(
@@ -255,24 +276,32 @@ HRESULT DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImage(
 
 HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
 {
+    return DXVK_FlushRenderingCommands(device, 0);
+}
+
+HRESULT DXVK_FlushRenderingCommands(ID3D11Device1 *device, UINT flags)
+{
     if (!device)
         return E_INVALIDARG;
-    /* Direct call into DXVK's immediate context — identical to
-     * D3D11VkInterop::FlushRenderingCommands(), avoiding per-Present COM
-     * QueryInterface/Release AND redundant LockSubmissionQueue()/ReleaseSubmissionQueue()
-     * while guaranteeing vkQueueSubmit() has entered KMD and stamped Bo->LastFence. */
     try {
-        auto *d3d11Dev = static_cast<dxvk::D3D11Device *>(device);
-        auto *immCtx = d3d11Dev->GetContext();
-        if (!immCtx)
-            return E_FAIL;
-        auto lock = immCtx->LockContext();
-        immCtx->ExecuteFlush(dxvk::GpuFlushType::ExplicitFlush, nullptr, true);
-        return S_OK;
+        auto *immCtx = static_cast<dxvk::D3D11Device *>(device)->GetContext();
+        return immCtx ? immCtx->FlushForPublication(flags) : E_FAIL;
     } catch (const dxvk::DxvkError &e) {
         dxvk::Logger::err(e.message());
         return E_FAIL;
     }
+}
+
+/* Only for a required GPU drain without a usable presentation fence.
+ * Release the immediate context lock before waiting for the finish FIFO. */
+HRESULT DXVK_DrainRenderingCommands(ID3D11Device1 *device)
+{
+    HRESULT hr = DXVK_FlushRenderingCommands(device, 0);
+    if (FAILED(hr))
+        return hr;
+    auto dxvkDev = static_cast<dxvk::D3D11Device *>(device)->GetDXVKDevice();
+    dxvkDev->drainSubmissions();
+    return dxvkDev->getDeviceStatus() == VK_SUCCESS ? S_OK : DXGI_ERROR_DEVICE_REMOVED;
 }
 
 void DXVK_TrimMemory(ID3D11Device1 *device)

@@ -31,6 +31,35 @@
 extern "C" {
 #endif
 
+#define A740_D11_FLUSH_UNLESS_NO_COMMANDS 0x1u
+#define A740_D11_FLUSH_TRIM_MEMORY        0x2u
+
+/* An empty CS chunk can still have a Signal or implicit flush in flight.
+ * UINT64_MAX wakes waiters on device loss and never proves publication. */
+typedef enum A740FlushAction {
+    A740_FLUSH_LOST,
+    A740_FLUSH_SKIP,
+    A740_FLUSH_COMPLETE,
+    A740_FLUSH_WAIT,
+    A740_FLUSH_SUBMIT
+} A740FlushAction;
+
+static inline A740FlushAction a740_flush_action(
+    uint32_t flags, bool pending, uint64_t target, uint64_t published, bool failed)
+{
+    if (failed || published == UINT64_MAX)
+        return A740_FLUSH_LOST;
+    if (pending)
+        return A740_FLUSH_SUBMIT;
+    if (published < target)
+        return A740_FLUSH_WAIT;
+    return (flags & A740_D11_FLUSH_UNLESS_NO_COMMANDS) ? A740_FLUSH_SKIP : A740_FLUSH_COMPLETE;
+}
+
+static inline bool a740_flush_trim_requested(uint32_t flags) {
+    return (flags & A740_D11_FLUSH_TRIM_MEMORY) != 0;
+}
+
 /* =========================================================================
  * Allocation Private Data ABI (struct topazgpu_alloc)
  *

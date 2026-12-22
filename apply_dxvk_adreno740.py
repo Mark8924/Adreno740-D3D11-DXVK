@@ -362,6 +362,12 @@ def main() -> None:
     #    VK_ERROR_UNKNOWN or VK_ERROR_DEVICE_LOST from vkWaitSemaphores / vkQueueSubmit.
     replace_once(
         root / "src/dxvk/dxvk_queue.cpp",
+        "      if (entry.timeline)\n"
+        "        m_submitTimeline.signal(entry.timeline);\n"
+        "\n"
+        "      if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)\n"
+        "        m_checkpoints->printHangInfo();\n"
+        "\n"
         "      // On success, pass it on to the queue thread\n"
         "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
         "\n"
@@ -381,24 +387,29 @@ def main() -> None:
         "        m_submitQueue.pop();\n"
         "        m_submitCond.notify_all();\n"
         "      }\n",
-        "      // On success, pass it on to the queue thread\n"
+        "      // Publish and wake the finish thread and submission waiters together.\n"
         "      bool doForward = (status == VK_SUCCESS) ||\n"
         "        (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);\n"
         "\n"
         "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
         "\n"
         "        if (doForward) {\n"
+        "          if (entry.timeline > publishedSubmission())\n"
+        "            m_submitTimeline.store(entry.timeline, std::memory_order_release);\n"
         "          m_finishQueue.push(std::move(entry));\n"
         "        } else {\n"
-        "          Logger::err(str::format(\"DxvkSubmissionQueue: Command submission failed: \", status));\n"
         "          // Never call m_device->waitForIdle() while holding m_mutex (self-deadlock).\n"
-        "          // Treat any fatal submission error as device lost so WDDM D3D11 UMD recovers.\n"
-        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
+        "          markDeviceLostLocked();\n"
         "        }\n"
         "\n"
         "        m_submitQueue.pop();\n"
-        "        m_submitCond.notify_all();\n"
         "      }\n"
+        "      m_submitCond.notify_all();\n"
+        "\n"
+        "      if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)\n"
+        "        m_checkpoints->printHangInfo();\n"
+        "      if (!doForward)\n"
+        "        Logger::err(str::format(\"DxvkSubmissionQueue: Command submission failed: \", status));\n"
         "\n"
         "      if (!doForward && entry.submit.cmdList != nullptr) {\n"
         "        entry.submit.cmdList->notifyObjects();\n"
@@ -420,7 +431,7 @@ def main() -> None:
         "          // Never call m_device->waitForIdle() inside finishCmdLists(): m_finishQueue\n"
         "          // still holds this entry until popped below, so waitForIdle() unconditionally\n"
         "          // self-deadlocks when vkWaitSemaphores returns VK_ERROR_UNKNOWN on adapter stop.\n"
-        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
+        "          markDeviceLost();\n"
         "        }\n",
         "dxvk_queue.cpp: avoid finishCmdLists waitForIdle self-deadlock on VK_ERROR_UNKNOWN",
     )
@@ -579,12 +590,14 @@ def main() -> None:
         "      return m_lastError.load();\n"
         "    }\n"
         "\n"
+        "    uint64_t publishedSubmission() const {\n"
+        "      return m_submitTimeline.load(std::memory_order_acquire);\n"
+        "    }\n"
+        "\n"
         "    void markDeviceLost() {\n"
-        "      m_lastError.store(VK_ERROR_DEVICE_LOST);\n"
-        "      m_submitTimeline.signal(~0ull);\n"
         "      std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      markDeviceLostLocked();\n"
         "      m_submitCond.notify_all();\n"
-        "      m_finishCond.notify_all();\n"
         "    }\n",
         "dxvk_queue.h: markDeviceLost unblocks submitTimeline and finish/submit conds",
     )
@@ -624,40 +637,63 @@ def main() -> None:
         "    m_submitTimeline.wait(submissionId);\n"
         "  }\n",
         "  void DxvkSubmissionQueue::synchronizeSubmission(uint64_t submissionId) {\n"
-        "    if (m_lastError.load() != VK_SUCCESS)\n"
+        "    if (publishedSubmission() >= submissionId)\n"
         "      return;\n"
-        "    m_submitTimeline.wait(submissionId);\n"
+        "    std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "    m_submitCond.wait(lock, [this, submissionId] {\n"
+        "      return publishedSubmission() >= submissionId;\n"
+        "    });\n"
         "  }\n",
-        "dxvk_queue.cpp: skip synchronizeSubmission wait when device is already lost",
+        "dxvk_queue.cpp: share submit condition with publication waiters",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_queue.h",
+        "    sync::Fence                 m_submitTimeline;\n",
+        "    std::atomic<uint64_t>       m_submitTimeline = { 0ull };\n"
+        "\n"
+        "    // All writers hold m_mutex. Loss is terminal, even for a late success.\n"
+        "    void markDeviceLostLocked() {\n"
+        "      m_lastError.store(VK_ERROR_DEVICE_LOST);\n"
+        "      m_submitTimeline.store(~0ull, std::memory_order_release);\n"
+        "      m_finishCond.notify_all();\n"
+        "    }\n",
+        "dxvk_queue.h: publish loss before waking any waiters",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_context_imm.h",
+        "    void ExecuteFlush(\n",
+        "    HRESULT FlushForPublication(UINT flags);\n\n"
+        "    void ExecuteFlush(\n",
+        "d3d11_context_imm.h: expose locked publication to the UMD",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.cpp",
+        "      auto& entry = m_queueOrdered.queue.emplace_back();\n"
+        "      entry.chunk = std::move(chunk);\n"
+        "      entry.seq = seq;\n"
+        "\n"
+        "      m_condOnAdd.notify_one();\n",
+        "      bool wake = m_queueOrdered.queue.empty() && m_queueHighPrio.queue.empty();\n"
+        "      auto& entry = m_queueOrdered.queue.emplace_back();\n"
+        "      entry.chunk = std::move(chunk);\n"
+        "      entry.seq = seq;\n"
+        "\n"
+        "      if (wake)\n"
+        "        m_condOnAdd.notify_one();\n",
+        "dxvk_cs.cpp: only wake the CS worker on empty-to-nonempty dispatch",
     )
 
     replace_once(
         root / "src/dxvk/dxvk_queue.cpp",
-        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
-        "        }\n"
-        "\n"
-        "        m_submitQueue.pop();\n"
-        "        m_submitCond.notify_all();\n",
-        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
-        "          m_submitTimeline.signal(~0ull);\n"
-        "          m_finishCond.notify_all();\n"
-        "        }\n"
-        "\n"
-        "        m_submitQueue.pop();\n"
-        "        m_submitCond.notify_all();\n",
-        "dxvk_queue.cpp: signal submitTimeline UINT64_MAX on submitCmdLists failure",
-    )
-
-    replace_once(
-        root / "src/dxvk/dxvk_queue.cpp",
-        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
-        "        }\n"
-        "      } else if (entry.present.presenter != nullptr) {\n",
-        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
-        "          m_submitTimeline.signal(~0ull);\n"
-        "        }\n"
-        "      } else if (entry.present.presenter != nullptr) {\n",
-        "dxvk_queue.cpp: signal submitTimeline UINT64_MAX on finishCmdLists failure",
+        "    m_submitQueue.push(std::move(entry));\n"
+        "    m_appendCond.notify_all();\n",
+        "    m_submitQueue.push(std::move(entry));\n"
+        "    if (m_submitQueue.size() == 1)\n"
+        "      m_appendCond.notify_one();\n",
+        "dxvk_queue.cpp: wake the sole submit worker only for the first entry",
     )
 
     replace_once(
@@ -707,6 +743,14 @@ def main() -> None:
         "    }\n",
         "    VkResult getDeviceStatus() const {\n"
         "      return m_submissionQueue.getLastError();\n"
+        "    }\n"
+        "\n"
+        "    void drainSubmissions() {\n"
+        "      m_submissionQueue.waitForIdle();\n"
+        "    }\n"
+        "\n"
+        "    uint64_t publishedSubmission() const {\n"
+        "      return m_submissionQueue.publishedSubmission();\n"
         "    }\n"
         "\n"
         "    void markDeviceLost() {\n"

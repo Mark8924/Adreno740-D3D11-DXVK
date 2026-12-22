@@ -42,51 +42,43 @@ SIZE_T APIENTRY a740_calc_device_size(
     return sizeof(A740D11Device) > min_sz ? sizeof(A740D11Device) : min_sz;
 }
 
-/* Synchronously flush DXVK's async CS thread and submit Vulkan command buffers
- * to KMD RING[2] FIFO when this device owns/opens cross-process shared resources
- * (DComp / DWM / WinUI). Do NOT stall the CPU waiting for GPU idle here —
- * blocking on every pfnFlush() breaks CPU/GPU pipelining and causes visible
- * window-drag jitter. Explicit CPU->GPU completion fences remain on Present,
- * Blt1(Present), ReleaseResource (KeyedMutex), ResolveSharedResource, and
- * DestroyResource(external_vk). */
-static void a740_flush_context_impl(A740D11Device *device) {
-    if (!device || !device->base.pCtx1)
-        return;
-    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-        device->base.presentFenceDisabled = TRUE;
-        tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
-        return;
-    }
-    if (InterlockedCompareExchange(&device->has_shared_resources, 0, 0) != 0 && device->base.pDev1) {
-        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
+/* Shared surfaces need vkQueueSubmit to return and stamp Bo->LastFence.
+ * Preserve the ordinary private-context Flush path for unflagged calls. */
+static BOOL a740_flush_context_impl(A740D11Device *device, UINT flags) {
+    if (!device || !device->base.pCtx1 || !device->base.pDev1)
+        return FALSE;
+
+    HRESULT hr;
+    if (flags || InterlockedCompareExchange(&device->has_shared_resources, 0, 0)) {
+        hr = DXVK_FlushRenderingCommands(device->base.pDev1, flags);
     } else {
-        ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        hr = ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1);
+        if (SUCCEEDED(hr))
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
     }
-    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-        device->base.presentFenceDisabled = TRUE;
+    /* Trim is independent of UNLESS_NO_COMMANDS, including S_FALSE. */
+    if (SUCCEEDED(hr) && a740_flush_trim_requested(flags))
+        DXVK_TrimMemory(device->base.pDev1);
+    if (FAILED(hr) || FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
         tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
-        return;
+        return FALSE;
     }
     if (device->retired_count > 0u)
         a740_reap_retired_vk(device, FALSE);
     tritonPerformAmortizedProcessing(&device->base);
+    return hr == S_OK;
 }
 
 static VOID APIENTRY a740_flush(D3D10DDI_HDEVICE hDevice) {
-    a740_flush_context_impl((A740D11Device *)hDevice.pDrvPrivate);
+    a740_flush_context_impl((A740D11Device *)hDevice.pDrvPrivate, 0);
 }
 
 static BOOL APIENTRY a740_flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags) {
-    (void)FlushFlags;
-    A740D11Device *device = (A740D11Device *)hDevice.pDrvPrivate;
-    if (!device || !device->base.pCtx1)
-        return FALSE;
-    a740_flush_context_impl(device);
-    return TRUE;
+    return a740_flush_context_impl((A740D11Device *)hDevice.pDrvPrivate, FlushFlags);
 }
 
 static BOOL APIENTRY a740_flush_wddm2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags) {
+    /* All context types here share one DXVK immediate stream. */
     (void)ContextType;
     return a740_flush11_1(hDevice, FlushFlags);
 }
@@ -179,9 +171,9 @@ static VOID APIENTRY a740_acquire_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HR
         } else {
             /* Flush queued DXVK commands before the acquire boundary so prior
              * commands on this device cannot reorder across the sync token. */
-            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
-                device->base.pCtx1) {
-                ID3D11DeviceContext1_Flush(device->base.pCtx1);
+            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1))) {
+                tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
+                dev_removed = TRUE;
             }
         }
     }
@@ -198,18 +190,9 @@ static VOID APIENTRY a740_release_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HR
     }
     BOOL dev_removed = FALSE;
     if (device->base.pDev1) {
-        if (FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-            device->base.presentFenceDisabled = TRUE;
+        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1))) {
             tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
             dev_removed = TRUE;
-        } else {
-            /* Non-blocking flush into KMD RING[2] FIFO stamps Bo->LastFence
-             * BEFORE releasing the WDDM 2.1 sync token to the consumer, without
-             * stalling the producer CPU thread on KeyedMutex release! */
-            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
-                device->base.pCtx1) {
-                ID3D11DeviceContext1_Flush(device->base.pCtx1);
-            }
         }
     }
     a740_dispatch_sync_token(device, hSync, TRUE, !dev_removed);
@@ -625,8 +608,9 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
          * releasing DXVK device/fence or destroying VkInstance. */
         if (device->retire_lock_init && device->retired_count > 0u) {
             if (device->base.pDev1 && SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-                (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
-                (void)a740_sync_gpu_done(device);
+                if (FAILED(a740_sync_gpu_done(device)) &&
+                    FAILED(DXVK_DrainRenderingCommands(device->base.pDev1)))
+                    A740_ERR("DestroyDevice: external resource drain failed");
             }
             a740_reap_retired_vk(device, TRUE);
         }

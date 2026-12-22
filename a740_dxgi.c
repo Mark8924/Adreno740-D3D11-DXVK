@@ -68,48 +68,32 @@ static HANDLE a740_acquire_event_locked(A740D11Device *device, int *out_slot) {
 #endif
 
 HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
-    if (!device->base.pCtx1)
+    if (device->wsi_shell_mode)
         return S_OK;
+    if (!device->base.pCtx1 || !device->base.pDev1)
+        return E_FAIL;
 
-    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-        device->base.presentFenceDisabled = TRUE;
+    if (FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
         tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
         return D3DDDIERR_DEVICEREMOVED;
     }
 
-    if (!device->base.presentLockInit) {
-        if (run_ahead > 0u && device->base.pDev1) {
-            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
-                ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        } else {
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        }
-        return S_OK;
-    }
-
-    EnterCriticalSection(&device->base.presentLock);
-    if (!device->base.presentFenceReady || device->base.presentFenceDisabled ||
-        !device->base.pPresentFence || !device->base.pCtx4) {
-        if (run_ahead > 0u && device->base.pDev1) {
-            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
-                ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        } else {
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        }
-        LeaveCriticalSection(&device->base.presentLock);
-        return S_OK;
+    if (device->base.presentLockInit)
+        EnterCriticalSection(&device->base.presentLock);
+    if (!device->base.presentLockInit || !device->base.presentFenceReady ||
+        device->base.presentFenceDisabled || !device->base.pPresentFence || !device->base.pCtx4) {
+        if (device->base.presentLockInit)
+            LeaveCriticalSection(&device->base.presentLock);
+        return run_ahead ? DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)
+                         : DXVK_DrainRenderingCommands(device->base.pDev1);
     }
 
     UINT64 sig_val = ++device->base.presentFenceValue;
     HRESULT hr = ID3D11DeviceContext4_Signal(device->base.pCtx4, device->base.pPresentFence, sig_val);
-    if (run_ahead > 0u && device->base.pDev1) {
-        /* Push DXVK's CS queue all the way into KMD RING[2] FIFO so Bo->LastFence is
-         * stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
-        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-    } else {
-        ID3D11DeviceContext1_Flush(device->base.pCtx1);
-    }
+    /* Signal already issued an explicit flush. Publish its ID before handing
+     * off to KMD or waiting for the GPU, even when run_ahead is zero. */
+    if (SUCCEEDED(hr))
+        hr = DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
     if (FAILED(hr)) {
         LeaveCriticalSection(&device->base.presentLock);
         return hr;
@@ -142,8 +126,9 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     int slot = -1;
     HANDLE ev = a740_acquire_event_locked(device, &slot);
     if (!ev) {
+        DWORD error = GetLastError();
         LeaveCriticalSection(&device->base.presentLock);
-        return HRESULT_FROM_WIN32(GetLastError());
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
     }
 
     hr = ID3D11Fence_SetEventOnCompletion(device->base.pPresentFence, wait_val, ev);
@@ -170,27 +155,18 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
     }
     LeaveCriticalSection(&device->base.presentLock);
 
-    if (wait != WAIT_OBJECT_0) {
-        UINT64 completed = 0ULL;
-        if (device->base.pPresentFence)
-            completed = ID3D11Fence_GetCompletedValue(device->base.pPresentFence);
-        A740_WARN("sync_gpu_paced: wait timed out (wait=%lu val=%llu done=%llu sig=%llu ahead=%u)",
-                  (unsigned long)wait, (unsigned long long)wait_val,
-                  (unsigned long long)completed, (unsigned long long)sig_val, run_ahead);
-        if (completed == (~0ULL) ||
-            (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1)))) {
-            device->base.presentFenceDisabled = TRUE;
-            tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
-            return D3DDDIERR_DEVICEREMOVED;
-        }
-        if (completed < wait_val) {
-            return (wait == WAIT_FAILED) ? E_FAIL : ((HRESULT)0x887A000AL); /* DXGI_ERROR_WAS_STILL_DRAWING */
-        }
-    }
-    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-        device->base.presentFenceDisabled = TRUE;
+    /* DXVK also wakes events on semaphore failure. */
+    UINT64 completed = ID3D11Fence_GetCompletedValue(device->base.pPresentFence);
+    if (completed == UINT64_MAX ||
+        FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
         tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
         return D3DDDIERR_DEVICEREMOVED;
+    }
+    if (completed < wait_val) {
+        A740_WARN("sync_gpu_paced: incomplete fence (wait=%lu val=%llu done=%llu sig=%llu ahead=%u)",
+                  (unsigned long)wait, (unsigned long long)wait_val,
+                  (unsigned long long)completed, (unsigned long long)sig_val, run_ahead);
+        return (wait == WAIT_FAILED) ? E_FAIL : ((HRESULT)0x887A000AL); /* DXGI_ERROR_WAS_STILL_DRAWING */
     }
     return S_OK;
 }
@@ -859,13 +835,8 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
          * direct primary Blt-Present drains before returning to GDI scanout. */
         hr = dst->base.IsPresentable ? a740_sync_gpu_done(device) : a740_sync_gpu_paced(device, 1u);
     } else if (dst->base.IsShared) {
-        /* Non-Present shared Blt: submit into KMD RING[2] FIFO (stamps Bo->LastFence)
-         * without stalling the producer CPU thread. */
-        if (device->base.pDev1 &&
-            FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
-            device->base.pCtx1) {
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        }
+        /* Publish Bo->LastFence before returning the shared surface. */
+        hr = DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
     }
 
     InterlockedDecrement(&device->base.presentInFlight);
@@ -1075,13 +1046,7 @@ HRESULT APIENTRY a740_dxgi_resolve_shared_resource(DXGI_DDI_ARG_RESOLVESHAREDRES
             tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
             return D3DDDIERR_DEVICEREMOVED;
         }
-        /* Non-blocking flush into KMD RING[2] FIFO stamps Bo->LastFence without
-         * stalling the producer CPU thread on ResolveSharedResource! */
-        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
-            device->base.pCtx1) {
-            ID3D11DeviceContext1_Flush(device->base.pCtx1);
-        }
-        return S_OK;
+        return DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
     }
     return S_OK;
 }

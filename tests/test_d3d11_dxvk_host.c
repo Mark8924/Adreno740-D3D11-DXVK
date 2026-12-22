@@ -1178,8 +1178,29 @@ static void test_wddm21_sync_token_dispatch(void) {
     g_tests_run++;
 }
 
+static void test_flush_publication(void) {
+    for (uint32_t flags = 0; flags < 4; ++flags) {
+        CHECK(a740_flush_trim_requested(flags) == ((flags & 2u) != 0));
+        A740FlushAction idle = (flags & 1u) ? A740_FLUSH_SKIP : A740_FLUSH_COMPLETE;
+        CHECK(a740_flush_action(flags, false, 0, 0, false) == idle);
+        CHECK(a740_flush_action(flags, false, 7, 7, false) == idle);
+        CHECK(a740_flush_action(flags, false, 7, 6, false) == A740_FLUSH_WAIT);
+        CHECK(a740_flush_action(flags, true, 7, 6, false) == A740_FLUSH_SUBMIT);
+        CHECK(a740_flush_action(flags, true, 7, 7, false) == A740_FLUSH_SUBMIT);
+
+        /* Both the error store before wake and the terminal wake itself
+         * must suppress success, even with a previously published ID. */
+        CHECK(a740_flush_action(flags, false, 7, 7, true) == A740_FLUSH_LOST);
+        CHECK(a740_flush_action(flags, true, 7, 6, true) == A740_FLUSH_LOST);
+        CHECK(a740_flush_action(flags, false, 7, UINT64_MAX, false) == A740_FLUSH_LOST);
+        CHECK(a740_flush_action(flags, true, 7, UINT64_MAX, true) == A740_FLUSH_LOST);
+    }
+    g_tests_run++;
+}
+
 int main(void) {
     test_dwm_ubwc_metadata();
+    test_flush_publication();
     test_kmd_alloc_abi_and_codec_enum_alignment();
     test_optimal_shared_tiling_and_storage_bit();
     test_shared_planar_render_targets();
